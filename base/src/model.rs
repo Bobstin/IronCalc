@@ -221,6 +221,34 @@ pub(crate) enum CellOrRange {
     Range((u32, i32, i32, i32, i32)),
 }
 
+/// An inclusive rectangle on one sheet, used to reason about spill areas and
+/// cell dependencies with O(1) intersection tests during spill ordering.
+#[derive(Clone, Copy)]
+pub(crate) struct SpillRect {
+    sheet: u32,
+    r1: i32,
+    c1: i32,
+    r2: i32,
+    c2: i32,
+}
+
+impl SpillRect {
+    fn intersects(&self, o: &SpillRect) -> bool {
+        self.sheet == o.sheet
+            && self.r1 <= o.r2
+            && o.r1 <= self.r2
+            && self.c1 <= o.c2
+            && o.c1 <= self.c2
+    }
+    /// Grows `self` to also cover `o` (both must be on the same sheet).
+    fn extend(&mut self, o: &SpillRect) {
+        self.r1 = self.r1.min(o.r1);
+        self.c1 = self.c1.min(o.c1);
+        self.r2 = self.r2.max(o.r2);
+        self.c2 = self.c2.max(o.c2);
+    }
+}
+
 /// A dynamical IronCalc model.
 ///
 /// Its is composed of a `Workbook`. Everything else are dynamical quantities:
@@ -3033,64 +3061,52 @@ impl<'a> Model<'a> {
 
     /// Returns all cells in the current spill area of a dynamic-formula anchor,
     /// including the anchor itself.
-    fn get_spill_area(&self, cell_ref: CellReferenceIndex) -> Vec<CellReferenceIndex> {
-        let ws = match self.workbook.worksheet(cell_ref.sheet) {
-            Ok(ws) => ws,
-            Err(_) => return Vec::new(),
-        };
+    /// Returns the spill area of a dynamic-array anchor as a single rectangle,
+    /// or `None` if the cell is not a dynamic-array anchor.
+    fn get_spill_area_rect(&self, cell_ref: CellReferenceIndex) -> Option<SpillRect> {
+        let ws = self.workbook.worksheet(cell_ref.sheet).ok()?;
         let (width, height) = match ws.cell(cell_ref.row, cell_ref.column) {
             Some(Cell::ArrayFormula {
                 r,
                 kind: ArrayKind::Dynamic,
                 ..
             }) => *r,
-            _ => return Vec::new(),
+            _ => return None,
         };
-        (cell_ref.row..cell_ref.row + height)
-            .flat_map(|r| {
-                (cell_ref.column..cell_ref.column + width).map(move |c| CellReferenceIndex {
-                    sheet: cell_ref.sheet,
-                    row: r,
-                    column: c,
-                })
-            })
-            .collect()
+        Some(SpillRect {
+            sheet: cell_ref.sheet,
+            r1: cell_ref.row,
+            c1: cell_ref.column,
+            r2: cell_ref.row + height - 1,
+            c2: cell_ref.column + width - 1,
+        })
     }
 
-    /// Returns true if any position in `positions` falls within a dependency of `cell`.
-    fn position_in_support(
-        &self,
-        cell: CellReferenceIndex,
-        positions: &[CellReferenceIndex],
-    ) -> bool {
-        let deps = match self.support.get(&cell) {
-            Some(d) => d,
-            None => return false,
-        };
-        for dep in deps {
-            match *dep {
-                CellOrRange::Cell((sheet, row, col)) => {
-                    if positions
-                        .iter()
-                        .any(|p| p.sheet == sheet && p.row == row && p.column == col)
-                    {
-                        return true;
-                    }
-                }
-                CellOrRange::Range((sheet, r1, c1, r2, c2)) => {
-                    if positions.iter().any(|p| {
-                        p.sheet == sheet
-                            && p.row >= r1
-                            && p.row <= r2
-                            && p.column >= c1
-                            && p.column <= c2
-                    }) {
-                        return true;
-                    }
-                }
-            }
+    /// Returns the dependency footprint of `cell` (from `support`) as a list of
+    /// rectangles, for O(1) intersection tests during spill ordering.
+    fn support_rects(&self, cell: CellReferenceIndex) -> Vec<SpillRect> {
+        match self.support.get(&cell) {
+            None => Vec::new(),
+            Some(deps) => deps
+                .iter()
+                .map(|dep| match *dep {
+                    CellOrRange::Cell((sheet, row, col)) => SpillRect {
+                        sheet,
+                        r1: row,
+                        c1: col,
+                        r2: row,
+                        c2: col,
+                    },
+                    CellOrRange::Range((sheet, r1, c1, r2, c2)) => SpillRect {
+                        sheet,
+                        r1,
+                        c1,
+                        r2,
+                        c2,
+                    },
+                })
+                .collect(),
         }
-        false
     }
 
     /// Evaluates the model using a two-phase algorithm that correctly handles dynamic arrays.
@@ -3143,9 +3159,12 @@ impl<'a> Model<'a> {
             let mut total_spill_area = 0u64;
             let mut max_spill_area = 0usize;
             for sc in &self.spill_cells {
-                let area = self.get_spill_area(*sc);
-                total_spill_area += area.len() as u64;
-                max_spill_area = max_spill_area.max(area.len());
+                let area_size = self
+                    .get_spill_area_rect(*sc)
+                    .map(|r| ((r.r2 - r.r1 + 1) as u64) * ((r.c2 - r.c1 + 1) as u64))
+                    .unwrap_or(0);
+                total_spill_area += area_size;
+                max_spill_area = max_spill_area.max(area_size as usize);
                 if let Some(deps) = self.support.get(sc) {
                     max_deps = max_deps.max(deps.len());
                     let mut has_range = false;
@@ -3196,29 +3215,97 @@ impl<'a> Model<'a> {
             self.clear_variable_stack();
             self.clear_lambdas();
 
-            // Phase 1: evaluate spill cells, correcting their order when needed.
+            // Phase 1: evaluate every spill cell in the current order, then look
+            // for an ordering violation — an earlier spill cell (index j) that
+            // reads a position written by a later one (index i). If found, move i
+            // before j and restart. This converges to the same order as a naive
+            // pairwise scan, but two optimizations keep each pass near-linear when
+            // most spills are independent (the common case — thousands of
+            // TRANSPOSEs over static ranges):
+            //
+            //   (#2) spill areas and dependencies are snapshotted once per pass as
+            //        rectangles, so the violation test is an O(1) rectangle
+            //        intersection instead of a per-position scan.
+            //   (#4) per-sheet bounding boxes prune the search to the "interacting"
+            //        spills — those whose area might be read, and those whose deps
+            //        might read an area. Independent spills are skipped entirely.
             for i in 0..self.spill_cells.len() {
-                let spill_cell = self.spill_cells[i];
-                self.evaluate_cell(spill_cell);
+                self.evaluate_cell(self.spill_cells[i]);
+            }
 
-                // Find every cell position written by this spill (anchor + spill cells).
-                let spill_area = self.get_spill_area(spill_cell);
+            // Snapshot area + dependency rectangles for every spill cell (in the
+            // current order).
+            let areas: Vec<Option<SpillRect>> = self
+                .spill_cells
+                .iter()
+                .map(|&sc| self.get_spill_area_rect(sc))
+                .collect();
+            let deps: Vec<Vec<SpillRect>> = self
+                .spill_cells
+                .iter()
+                .map(|&sc| self.support_rects(sc))
+                .collect();
 
-                // If any of those positions is a dependency of a spill cell that was
-                // evaluated earlier (index j < i), the current cell must come first.
+            // (#4) Per-sheet bounding boxes: union of all area rects and of all
+            // dependency rects. A dependency can only read an area if it hits the
+            // area bbox; an area can only be read if it hits the dependency bbox.
+            let mut area_bbox: HashMap<u32, SpillRect> = HashMap::new();
+            for a in areas.iter().flatten() {
+                area_bbox
+                    .entry(a.sheet)
+                    .and_modify(|b| b.extend(a))
+                    .or_insert(*a);
+            }
+            let mut dep_bbox: HashMap<u32, SpillRect> = HashMap::new();
+            for ds in &deps {
+                for d in ds {
+                    dep_bbox
+                        .entry(d.sheet)
+                        .and_modify(|b| b.extend(d))
+                        .or_insert(*d);
+                }
+            }
+
+            // A spill cell is a candidate "reader" only if one of its deps hits the
+            // area bbox; a spill area is a candidate "target" only if it hits the
+            // dep bbox. Everything else cannot participate in a reorder.
+            let is_reader: Vec<bool> = deps
+                .iter()
+                .map(|ds| {
+                    ds.iter()
+                        .any(|d| area_bbox.get(&d.sheet).is_some_and(|b| d.intersects(b)))
+                })
+                .collect();
+            let is_target: Vec<bool> = areas
+                .iter()
+                .map(|a| {
+                    a.as_ref()
+                        .is_some_and(|a| dep_bbox.get(&a.sheet).is_some_and(|b| a.intersects(b)))
+                })
+                .collect();
+
+            // Find the first ordering violation among the interacting spills:
+            // smallest i whose area is read by some earlier reader j (< i); move i
+            // just before that j.
+            let mut violation: Option<(usize, usize)> = None;
+            'outer: for i in 0..self.spill_cells.len() {
+                if !is_target[i] {
+                    continue;
+                }
+                let Some(area_i) = areas[i] else { continue };
                 for j in 0..i {
-                    let prev = self.spill_cells[j];
-                    if self.position_in_support(prev, &spill_area) {
-                        let moved = self.spill_cells.remove(i);
-                        self.spill_cells.insert(j, moved);
-                        retry = true;
-                        restart_count += 1;
-                        break;
+                    if is_reader[j] && deps[j].iter().any(|d| d.intersects(&area_i)) {
+                        violation = Some((i, j));
+                        break 'outer;
                     }
                 }
-                if retry {
-                    break;
-                }
+            }
+
+            if let Some((i, j)) = violation {
+                let moved = self.spill_cells.remove(i);
+                self.spill_cells.insert(j, moved);
+                retry = true;
+                restart_count += 1;
             }
         }
 
