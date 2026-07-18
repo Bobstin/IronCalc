@@ -3109,45 +3109,164 @@ impl<'a> Model<'a> {
         }
     }
 
-    /// Evaluates the model using a two-phase algorithm that correctly handles dynamic arrays.
-    ///
-    /// Phase 1 evaluates all spill-capable cells first (in dependency order), so their spill
-    /// areas are populated before any other cell reads from them.  When a spill cell writes
-    /// into a position that an earlier spill cell depends on, the two cells are reordered and
-    /// the phase restarts.  A restart bound of N*N prevents infinite loops caused by circular
-    /// dependencies between spill cells.
-    ///
-    /// Phase 2 evaluates every remaining cell in natural order.  Because all spill areas have
-    /// already been written, regular cells always read the correct spill values.
+    /// Statically collects the cell/range references of a spill cell's formula
+    /// as rectangles, by walking the parsed AST — without evaluating. Relative
+    /// references are resolved against `cell`; defined names are followed one
+    /// level to their cell/range target. Dynamic references that cannot be known
+    /// statically (OFFSET, INDIRECT, spill `#` operator, name→formula) are simply
+    /// not reported; that only means the topological seed may miss an edge, which
+    /// the post-evaluation iterative pass still catches and fixes.
+    fn static_support_rects(&self, cell: CellReferenceIndex) -> Vec<SpillRect> {
+        let mut out = Vec::new();
+        let f = match self.fetch_cell(cell).and_then(|c| c.get_formula()) {
+            Some(f) => f,
+            None => return out,
+        };
+        let sheet = cell.sheet as usize;
+        let node = match self.parsed_formulas.get(sheet).and_then(|v| v.get(f as usize)) {
+            Some((n, _)) => n,
+            None => return out,
+        };
+        self.collect_reference_rects(node, cell, &mut out, 0);
+        out
+    }
+
+    /// Recursive AST walk used by [`Self::static_support_rects`]. `depth` bounds
+    /// defined-name following to avoid cycles.
+    fn collect_reference_rects(
+        &self,
+        node: &Node,
+        cell: CellReferenceIndex,
+        out: &mut Vec<SpillRect>,
+        depth: u32,
+    ) {
+        use crate::expressions::parser::Node::*;
+        match node {
+            ReferenceKind {
+                sheet_index,
+                absolute_row,
+                absolute_column,
+                row,
+                column,
+                ..
+            } => {
+                let r = if *absolute_row { *row } else { *row + cell.row };
+                let c = if *absolute_column {
+                    *column
+                } else {
+                    *column + cell.column
+                };
+                out.push(SpillRect {
+                    sheet: *sheet_index,
+                    r1: r,
+                    c1: c,
+                    r2: r,
+                    c2: c,
+                });
+            }
+            RangeKind {
+                sheet_index,
+                absolute_row1,
+                absolute_column1,
+                row1,
+                column1,
+                absolute_row2,
+                absolute_column2,
+                row2,
+                column2,
+                ..
+            } => {
+                let r1 = if *absolute_row1 { *row1 } else { *row1 + cell.row };
+                let r2 = if *absolute_row2 { *row2 } else { *row2 + cell.row };
+                let c1 = if *absolute_column1 {
+                    *column1
+                } else {
+                    *column1 + cell.column
+                };
+                let c2 = if *absolute_column2 {
+                    *column2
+                } else {
+                    *column2 + cell.column
+                };
+                out.push(SpillRect {
+                    sheet: *sheet_index,
+                    r1: r1.min(r2),
+                    c1: c1.min(c2),
+                    r2: r1.max(r2),
+                    c2: c1.max(c2),
+                });
+            }
+            DefinedNameKind((name, scope, _)) => {
+                if depth == 0 {
+                    if let Ok(Some(p)) = self.get_parsed_defined_name(name, *scope) {
+                        match p {
+                            ParsedDefinedName::CellReference(r) => out.push(SpillRect {
+                                sheet: r.sheet,
+                                r1: r.row,
+                                c1: r.column,
+                                r2: r.row,
+                                c2: r.column,
+                            }),
+                            ParsedDefinedName::RangeReference(range) => out.push(SpillRect {
+                                sheet: range.left.sheet,
+                                r1: range.left.row,
+                                c1: range.left.column,
+                                r2: range.right.row,
+                                c2: range.right.column,
+                            }),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            OpRangeKind { left, right }
+            | OpConcatenateKind { left, right }
+            | OpSumKind { left, right, .. }
+            | OpProductKind { left, right, .. }
+            | OpPowerKind { left, right }
+            | CompareKind { left, right, .. } => {
+                self.collect_reference_rects(left, cell, out, depth);
+                self.collect_reference_rects(right, cell, out, depth);
+            }
+            UnaryKind { right, .. } => self.collect_reference_rects(right, cell, out, depth),
+            ImplicitIntersection { child, .. } | SpillRangeOperator { child } => {
+                self.collect_reference_rects(child, cell, out, depth)
+            }
+            FunctionKind { args, .. }
+            | NamedFunctionKind { args, .. }
+            | LambdaCallKind { args, .. } => {
+                for a in args {
+                    self.collect_reference_rects(a, cell, out, depth);
+                }
+            }
+            LambdaDefKind { body, .. } => self.collect_reference_rects(body, cell, out, depth),
+            _ => {}
+        }
+    }
+
     /// Reorders `self.spill_cells` so that a spill whose area is read by another
     /// spill comes first, using a single topological sort.
     ///
-    /// One discovery pass evaluates every spill (populating `support` and each
-    /// spill area), after which the dependency edges among spills are found with
-    /// rectangle intersection and per-sheet bounding-box pruning (so the ~99% of
-    /// spills that are independent — e.g. TRANSPOSE over a static range — are
-    /// skipped). Kahn's algorithm then produces the order in one shot.
+    /// The seed graph is built *statically* — spill areas from the imported
+    /// dynamic-array dimensions and dependencies from a parsed-AST walk — so no
+    /// evaluation pass is needed here. Edges are found with rectangle
+    /// intersection and per-sheet bounding-box pruning (the ~99% of spills that
+    /// are independent, e.g. TRANSPOSE over a static range, are skipped). Kahn's
+    /// algorithm then produces the order in one shot.
     ///
-    /// Ties preserve the original order (a stable sort), matching the previous
-    /// behavior. If a cycle is detected the order is left unchanged and the
-    /// caller's bounded iterative loop handles it.
+    /// This order is only a good starting point: statically-invisible
+    /// dependencies (OFFSET/INDIRECT/spill `#`) or value-dependent spill sizes
+    /// can still leave a violation, which the caller's post-evaluation iterative
+    /// loop detects and repairs. Ties preserve the original order (stable). A
+    /// cycle leaves the order unchanged for the iterative fallback.
     fn topologically_order_spills(&mut self) {
         let n = self.spill_cells.len();
         if n < 2 {
             return;
         }
 
-        // Discovery pass: evaluate every spill so `support` and spill areas exist.
-        self.cells.clear();
-        self.ifs_cache.clear();
-        self.support.clear();
-        self.clear_variable_stack();
-        self.clear_lambdas();
-        for i in 0..n {
-            self.evaluate_cell(self.spill_cells[i]);
-        }
-
-        // Snapshot area + dependency rectangles for each spill (by current index).
+        // Snapshot area + dependency rectangles for each spill (by current index),
+        // both derived statically — no evaluation.
         let areas: Vec<Option<SpillRect>> = self
             .spill_cells
             .iter()
@@ -3156,7 +3275,7 @@ impl<'a> Model<'a> {
         let deps: Vec<Vec<SpillRect>> = self
             .spill_cells
             .iter()
-            .map(|&sc| self.support_rects(sc))
+            .map(|&sc| self.static_support_rects(sc))
             .collect();
 
         // Per-sheet bounding boxes to prune non-interacting spills (#4).
