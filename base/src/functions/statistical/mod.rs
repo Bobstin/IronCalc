@@ -13,7 +13,7 @@ mod gamma;
 mod gauss;
 mod geomean;
 mod hypegeom;
-mod if_ifs;
+pub(crate) mod if_ifs;
 mod linest;
 mod log_normal;
 mod mode_functions;

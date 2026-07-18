@@ -3104,7 +3104,83 @@ impl<'a> Model<'a> {
     /// Phase 2 evaluates every remaining cell in natural order.  Because all spill areas have
     /// already been written, regular cells always read the correct spill values.
     pub fn evaluate(&mut self) {
+        // Debug tracing, opt-in via env vars (build-for-ourselves branch only):
+        //   IRONCALC_TRACE       -> phase timing, per-sheet progress, IFS counters
+        //   IRONCALC_SPILL_STATS -> one pass + spill dependency-composition stats
+        let trace = std::env::var("IRONCALC_TRACE").is_ok();
+        let t_start = std::time::Instant::now();
         self.collect_spill_cells();
+        if trace {
+            eprintln!(
+                "[eval] collect_spill_cells: {} spill cells in {:.2}s",
+                self.spill_cells.len(),
+                t_start.elapsed().as_secs_f64()
+            );
+        }
+
+        // Diagnostic: one evaluation pass + dependency-composition stats, then
+        // return. Lets us characterize the spill graph without paying the
+        // O(N^2) reordering cost. Enable with IRONCALC_SPILL_STATS.
+        if std::env::var("IRONCALC_SPILL_STATS").is_ok() {
+            self.cells.clear();
+            self.ifs_cache.clear();
+            self.support.clear();
+            self.clear_variable_stack();
+            self.clear_lambdas();
+            let t0 = std::time::Instant::now();
+            for i in 0..self.spill_cells.len() {
+                self.evaluate_cell(self.spill_cells[i]);
+            }
+            eprintln!(
+                "[spill-stats] evaluated {} spill cells in {:.2}s",
+                self.spill_cells.len(),
+                t0.elapsed().as_secs_f64()
+            );
+            let mut n_cell_deps = 0u64;
+            let mut n_range_deps = 0u64;
+            let mut cells_with_range = 0u64;
+            let mut max_deps = 0usize;
+            let mut total_spill_area = 0u64;
+            let mut max_spill_area = 0usize;
+            for sc in &self.spill_cells {
+                let area = self.get_spill_area(*sc);
+                total_spill_area += area.len() as u64;
+                max_spill_area = max_spill_area.max(area.len());
+                if let Some(deps) = self.support.get(sc) {
+                    max_deps = max_deps.max(deps.len());
+                    let mut has_range = false;
+                    for d in deps {
+                        match d {
+                            CellOrRange::Cell(_) => n_cell_deps += 1,
+                            CellOrRange::Range(_) => {
+                                n_range_deps += 1;
+                                has_range = true;
+                            }
+                        }
+                    }
+                    if has_range {
+                        cells_with_range += 1;
+                    }
+                }
+            }
+            eprintln!(
+                "[spill-stats] cell_deps={n_cell_deps} range_deps={n_range_deps} \
+                 cells_with_range={cells_with_range} max_deps={max_deps} \
+                 total_spill_area={total_spill_area} max_spill_area={max_spill_area}"
+            );
+            // Continue to a normal (unoptimized) finish so the caller still gets
+            // values, but skip the expensive reorder loop for this diagnostic.
+            let all_cells = self.get_all_cells();
+            for cell in all_cells {
+                self.evaluate_cell(CellReferenceIndex {
+                    sheet: cell.index,
+                    row: cell.row,
+                    column: cell.column,
+                });
+            }
+            self.evaluate_conditional_formatting();
+            return;
+        }
 
         let n = self.spill_cells.len();
         // Each restart fixes at least one pair; O(N*N) restarts suffice.
@@ -3146,17 +3222,74 @@ impl<'a> Model<'a> {
             }
         }
 
+        if trace {
+            eprintln!(
+                "[eval] phase 1 (spills) done: {} restarts, {:.2}s elapsed",
+                restart_count,
+                t_start.elapsed().as_secs_f64()
+            );
+        }
+
         // Phase 2: evaluate everything else; spill cells are already Evaluated and skipped.
         // Fallback when max restarts is exceeded (circular spill dependency).
         let all_cells = self.get_all_cells();
+        let total = all_cells.len();
+        let t_phase2 = std::time::Instant::now();
+        let mut done = 0usize;
+        let mut cur_sheet: i32 = -1;
         for cell in all_cells {
+            if trace {
+                if cell.index as i32 != cur_sheet {
+                    cur_sheet = cell.index as i32;
+                    eprintln!(
+                        "[eval] phase 2: entering sheet {} at {}/{} cells, {:.2}s",
+                        cell.index,
+                        done,
+                        total,
+                        t_start.elapsed().as_secs_f64()
+                    );
+                }
+                if done % 100_000 == 0 && done > 0 {
+                    eprintln!(
+                        "[eval] phase 2: {}/{} cells, {:.2}s (phase2 {:.2}s)",
+                        done,
+                        total,
+                        t_start.elapsed().as_secs_f64(),
+                        t_phase2.elapsed().as_secs_f64()
+                    );
+                }
+            }
             self.evaluate_cell(CellReferenceIndex {
                 sheet: cell.index,
                 row: cell.row,
                 column: cell.column,
             });
+            done += 1;
+        }
+        if trace {
+            eprintln!(
+                "[eval] phase 2 done: {} cells in {:.2}s (total {:.2}s)",
+                total,
+                t_phase2.elapsed().as_secs_f64(),
+                t_start.elapsed().as_secs_f64()
+            );
+            use crate::functions::statistical::if_ifs::{
+                IFS_FAST_HITS, IFS_INDEX_BUILDS, IFS_SLOW_SCANS,
+            };
+            eprintln!(
+                "[ifs] fast_hits={} index_builds={} slow_scans={}",
+                IFS_FAST_HITS.load(std::sync::atomic::Ordering::Relaxed),
+                IFS_INDEX_BUILDS.load(std::sync::atomic::Ordering::Relaxed),
+                IFS_SLOW_SCANS.load(std::sync::atomic::Ordering::Relaxed),
+            );
         }
         self.evaluate_conditional_formatting();
+        if trace {
+            eprintln!(
+                "[eval] conditional formatting done, total {:.2}s",
+                t_start.elapsed().as_secs_f64()
+            );
+        }
     }
 
     /// Removes the content of every cell in the range but leaves the style.

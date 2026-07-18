@@ -43,6 +43,22 @@ fn accumulate_ifs(bucket: &mut IfsBucket, value: &CalcResult) {
 /// building. Below this the one-shot scan is cheaper than hashing every row.
 const IFS_INDEX_MIN_ROWS: i32 = 64;
 
+/// Opt-in instrumentation counters for the *IFS path (set env `IRONCALC_TRACE`).
+/// `FAST_HITS`  = calls served by an O(1) index lookup,
+/// `INDEX_BUILDS` = number of times an index was materialized (should be tiny),
+/// `SLOW_SCANS`  = calls that fell back to the exact per-row scan.
+pub(crate) static IFS_FAST_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(crate) static IFS_INDEX_BUILDS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(crate) static IFS_SLOW_SCANS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn ifs_trace_enabled() -> bool {
+    std::env::var("IRONCALC_TRACE").is_ok()
+}
+
 /// Normalizes a *cell* value into a grouping-key part, mirroring the equality
 /// semantics of `build_criteria`:
 ///   * numeric strings fold onto `Num` (so `"46192"` matches the number 46192),
@@ -343,7 +359,8 @@ impl<'a> Model<'a> {
 
         // ---- Fast path: equality-only criteria over a large enough range. ----
         let mut query_key: Option<Vec<IfsKeyPart>> = Some(Vec::with_capacity(case_count));
-        for criterion in criteria.iter() {
+        let mut reject_criterion: Option<usize> = None;
+        for (i, criterion) in criteria.iter().enumerate() {
             match ifs_equality_key(criterion, self.locale) {
                 Some(k) => {
                     if let Some(q) = query_key.as_mut() {
@@ -352,6 +369,7 @@ impl<'a> Model<'a> {
                 }
                 None => {
                     query_key = None;
+                    reject_criterion = Some(i);
                     break;
                 }
             }
@@ -365,6 +383,34 @@ impl<'a> Model<'a> {
                     == (sum_range.right.column - sum_range.left.column)
         });
 
+        if ifs_trace_enabled() && query_key.is_none() && n_rows >= IFS_INDEX_MIN_ROWS {
+            let idx = reject_criterion.unwrap_or(usize::MAX);
+            let kind = criteria
+                .get(idx)
+                .map(|c| match c {
+                    CalcResult::Number(_) => "Number",
+                    CalcResult::String(_) => "String",
+                    CalcResult::Boolean(_) => "Boolean",
+                    CalcResult::Range { .. } => "Range",
+                    CalcResult::Array(_) => "Array",
+                    CalcResult::Error { .. } => "Error",
+                    CalcResult::EmptyCell => "EmptyCell",
+                    CalcResult::EmptyArg => "EmptyArg",
+                    CalcResult::Lambda(_) => "Lambda",
+                })
+                .unwrap_or("?");
+            eprintln!(
+                "[ifs] fast-path REJECT (non-equality criterion #{idx}, kind={kind}) \
+                 sheet={} rows={} at cell r{}c{}",
+                sum_range.left.sheet, n_rows, cell.row, cell.column
+            );
+        } else if ifs_trace_enabled() && !same_shape && n_rows >= IFS_INDEX_MIN_ROWS {
+            eprintln!(
+                "[ifs] fast-path REJECT (shape mismatch) sheet={} rows={} at cell r{}c{}",
+                sum_range.left.sheet, n_rows, cell.row, cell.column
+            );
+        }
+
         if let Some(query_key) = query_key {
             if n_rows >= IFS_INDEX_MIN_ROWS && same_shape {
                 let key = IfsCacheKey {
@@ -375,9 +421,23 @@ impl<'a> Model<'a> {
                         .collect(),
                 };
                 if !self.ifs_cache.contains_key(&key) {
+                    if ifs_trace_enabled() {
+                        IFS_INDEX_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        eprintln!(
+                            "[ifs] building index: sheet={} rows={} cols(criteria)={} at cell r{}c{}",
+                            sum_range.left.sheet,
+                            n_rows,
+                            ranges.len(),
+                            cell.row,
+                            cell.column
+                        );
+                    }
                     let groups =
                         self.build_ifs_index(&sum_range, ranges.as_slice(), bounds, case_count);
                     self.ifs_cache.insert(key.clone(), groups);
+                }
+                if ifs_trace_enabled() {
+                    IFS_FAST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 let bucket = self
                     .ifs_cache
@@ -394,6 +454,9 @@ impl<'a> Model<'a> {
         }
 
         // ---- Slow path: exact per-row scan. ----
+        if ifs_trace_enabled() {
+            IFS_SLOW_SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let mut fn_criteria = Vec::new();
         for criterion in criteria.iter() {
             fn_criteria.push(build_criteria(criterion, self.locale));

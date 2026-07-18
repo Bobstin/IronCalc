@@ -51,7 +51,7 @@ mod cast;
 mod conditional_formatting;
 mod constants;
 mod cut_paste;
-mod functions;
+pub(crate) mod functions;
 mod implicit_intersection;
 mod model;
 mod styles;

@@ -18,7 +18,7 @@ mod lookup_and_reference;
 mod macros;
 mod math_and_trigonometry;
 mod spill_functions;
-mod statistical;
+pub(crate) mod statistical;
 mod subtotal;
 mod text;
 pub(crate) mod util;
