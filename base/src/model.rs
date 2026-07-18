@@ -3119,6 +3119,133 @@ impl<'a> Model<'a> {
     ///
     /// Phase 2 evaluates every remaining cell in natural order.  Because all spill areas have
     /// already been written, regular cells always read the correct spill values.
+    /// Reorders `self.spill_cells` so that a spill whose area is read by another
+    /// spill comes first, using a single topological sort.
+    ///
+    /// One discovery pass evaluates every spill (populating `support` and each
+    /// spill area), after which the dependency edges among spills are found with
+    /// rectangle intersection and per-sheet bounding-box pruning (so the ~99% of
+    /// spills that are independent — e.g. TRANSPOSE over a static range — are
+    /// skipped). Kahn's algorithm then produces the order in one shot.
+    ///
+    /// Ties preserve the original order (a stable sort), matching the previous
+    /// behavior. If a cycle is detected the order is left unchanged and the
+    /// caller's bounded iterative loop handles it.
+    fn topologically_order_spills(&mut self) {
+        let n = self.spill_cells.len();
+        if n < 2 {
+            return;
+        }
+
+        // Discovery pass: evaluate every spill so `support` and spill areas exist.
+        self.cells.clear();
+        self.ifs_cache.clear();
+        self.support.clear();
+        self.clear_variable_stack();
+        self.clear_lambdas();
+        for i in 0..n {
+            self.evaluate_cell(self.spill_cells[i]);
+        }
+
+        // Snapshot area + dependency rectangles for each spill (by current index).
+        let areas: Vec<Option<SpillRect>> = self
+            .spill_cells
+            .iter()
+            .map(|&sc| self.get_spill_area_rect(sc))
+            .collect();
+        let deps: Vec<Vec<SpillRect>> = self
+            .spill_cells
+            .iter()
+            .map(|&sc| self.support_rects(sc))
+            .collect();
+
+        // Per-sheet bounding boxes to prune non-interacting spills (#4).
+        let mut area_bbox: HashMap<u32, SpillRect> = HashMap::new();
+        for a in areas.iter().flatten() {
+            area_bbox
+                .entry(a.sheet)
+                .and_modify(|b| b.extend(a))
+                .or_insert(*a);
+        }
+        let mut dep_bbox: HashMap<u32, SpillRect> = HashMap::new();
+        for ds in &deps {
+            for d in ds {
+                dep_bbox
+                    .entry(d.sheet)
+                    .and_modify(|b| b.extend(d))
+                    .or_insert(*d);
+            }
+        }
+        // Readers: spills whose deps might read some area. Targets: spills whose
+        // area might be read. Only reader x target pairs can form an edge.
+        let readers: Vec<usize> = (0..n)
+            .filter(|&j| {
+                deps[j]
+                    .iter()
+                    .any(|d| area_bbox.get(&d.sheet).is_some_and(|b| d.intersects(b)))
+            })
+            .collect();
+        let targets: Vec<usize> = (0..n)
+            .filter(|&i| {
+                areas[i]
+                    .as_ref()
+                    .is_some_and(|a| dep_bbox.get(&a.sheet).is_some_and(|b| a.intersects(b)))
+            })
+            .collect();
+
+        // Build edges target -> reader (target must be evaluated before reader)
+        // for every reader that actually reads the target's area.
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut indegree: Vec<usize> = vec![0; n];
+        for &i in &targets {
+            let Some(area_i) = areas[i] else { continue };
+            for &j in &readers {
+                if i == j {
+                    continue;
+                }
+                if deps[j].iter().any(|d| d.intersects(&area_i)) {
+                    adj[i].push(j);
+                    indegree[j] += 1;
+                }
+            }
+        }
+
+        // Kahn's algorithm, preserving original order among ready nodes so the
+        // result is a stable refinement of the current order.
+        let mut order: Vec<usize> = Vec::with_capacity(n);
+        let mut ready: std::collections::VecDeque<usize> = (0..n)
+            .filter(|&i| indegree[i] == 0)
+            .collect::<Vec<_>>()
+            .into();
+        while let Some(node) = ready.pop_front() {
+            order.push(node);
+            // Collect newly-ready successors, keeping them in ascending index
+            // order for stability.
+            let mut newly_ready: Vec<usize> = Vec::new();
+            for &succ in &adj[node] {
+                indegree[succ] -= 1;
+                if indegree[succ] == 0 {
+                    newly_ready.push(succ);
+                }
+            }
+            newly_ready.sort_unstable();
+            for s in newly_ready {
+                ready.push_back(s);
+            }
+        }
+
+        // A complete order means the graph was acyclic; apply it. Otherwise leave
+        // the spill order as-is for the iterative fallback.
+        if order.len() == n {
+            let reordered: Vec<CellReferenceIndex> =
+                order.iter().map(|&idx| self.spill_cells[idx]).collect();
+            self.spill_cells = reordered;
+        }
+    }
+
+    /// Evaluates the whole model. Spill (dynamic-array) cells are ordered first
+    /// so their spilled values are available before other cells read them, then
+    /// every remaining cell is evaluated.
     pub fn evaluate(&mut self) {
         // Debug tracing, opt-in via env vars (build-for-ourselves branch only):
         //   IRONCALC_TRACE       -> phase timing, per-sheet progress, IFS counters
@@ -3200,6 +3327,15 @@ impl<'a> Model<'a> {
             self.evaluate_conditional_formatting();
             return;
         }
+
+        // Compute a dependency-respecting order for the spill cells in a single
+        // topological sort (one discovery evaluation pass + Kahn's algorithm),
+        // instead of discovering violations one at a time and restarting. In the
+        // common case this leaves the iterative refine loop below with nothing to
+        // do (one confirming pass), so phase 1 costs ~2 evaluation passes rather
+        // than one-per-violation. If the spill graph has a cycle, we leave the
+        // order untouched and rely on the iterative loop (bounded) as before.
+        self.topologically_order_spills();
 
         let n = self.spill_cells.len();
         // Each restart fixes at least one pair; O(N*N) restarts suffice.
