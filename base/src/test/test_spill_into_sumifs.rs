@@ -126,3 +126,22 @@ fn sort_empty_middle_arg() {
     println!("SORT(,,1):    E1={}", model._get_text("E1"));
     println!("SORT(,,-1):   F1={}", model._get_text("F1"));
 }
+
+#[test]
+fn index_with_array_row_arg_spills() {
+    let mut model = new_empty_model();
+    // A lookup column (like SOFR_DISC): A1..A5
+    model._set("A1", "10"); model._set("A2", "20"); model._set("A3", "30");
+    model._set("A4", "40"); model._set("A5", "50");
+    // A spilled row of indices in C1:E1 (like Month+1): 2,3,4
+    model._set("H1", "2"); model._set("H2", "3"); model._set("H3", "4");
+    model._set("C1", "=TRANSPOSE(H1:H3)");     // spills 2,3,4 across C1:E1
+    // INDEX(A1:A5, {2,3,4}, 1) should spill -> 20,30,40
+    model._set("C3", "=INDEX(A1:A5, C1:E1, 1)");
+    model.evaluate();
+    println!("row idx C1={} D1={} E1={}", model._get_text("C1"), model._get_text("D1"), model._get_text("E1"));
+    println!("INDEX spill C3={} D3={} E3={}", model._get_text("C3"), model._get_text("D3"), model._get_text("E3"));
+    assert_eq!(model._get_text("C3"), "20");
+    assert_eq!(model._get_text("D3"), "30");
+    assert_eq!(model._get_text("E3"), "40");
+}

@@ -278,11 +278,33 @@ impl<'a> Model<'a> {
                 };
             }
         }
+        let two_arg = args.len() == 2;
+
+        // The row/column arguments may themselves be arrays (e.g. INDEX(data,
+        // Month+1, 1) where `Month+1` is a spilled row vector). In that case
+        // INDEX broadcasts, producing one result per index — matching Excel's
+        // dynamic-array behavior. Detect that here before collapsing to scalars.
+        let row_arg = match self.get_number_or_array(&args[1], cell) {
+            Ok(v) => v,
+            Err(s) => return s,
+        };
+        let col_arg = if two_arg {
+            NumberOrArray::Number(0.0)
+        } else {
+            match self.get_number_or_array(&args[2], cell) {
+                Ok(v) => v,
+                Err(s) => return s,
+            }
+        };
+        if matches!(row_arg, NumberOrArray::Array(_)) || matches!(col_arg, NumberOrArray::Array(_)) {
+            return self.index_broadcast(&args[0], &row_arg, &col_arg, two_arg, cell);
+        }
+
         // A missing or empty argument evaluates to 0, which means "the whole
         // row/column". A negative index is an error.
-        let row_num = match self.get_number(&args[1], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
+        let row_num = match row_arg {
+            NumberOrArray::Number(f) => f,
+            NumberOrArray::Array(_) => unreachable!(),
         };
         if row_num < 0.0 {
             return CalcResult::Error {
@@ -291,14 +313,9 @@ impl<'a> Model<'a> {
                 message: "Argument must be >= 0".to_string(),
             };
         }
-        let two_arg = args.len() == 2;
-        let col_num = if two_arg {
-            0.0
-        } else {
-            match self.get_number(&args[2], cell) {
-                Ok(f) => f,
-                Err(s) => return s,
-            }
+        let col_num = match col_arg {
+            NumberOrArray::Number(f) => f,
+            NumberOrArray::Array(_) => unreachable!(),
         };
         if col_num < 0.0 {
             return CalcResult::Error {
@@ -375,6 +392,110 @@ impl<'a> Model<'a> {
                 message: "Expecting a Range".to_string(),
             },
         }
+    }
+
+    /// Broadcasts INDEX over array-valued row/column arguments, producing one
+    /// result per index pair. Excel spills the result: with an array of row
+    /// indices and a scalar column, the output has the same shape as the row
+    /// array (and symmetrically for columns). When both are arrays, the output
+    /// is `rows(row_arg)` x `cols(col_arg)` (outer product), matching Excel.
+    fn index_broadcast(
+        &mut self,
+        data_node: &Node,
+        row_arg: &NumberOrArray,
+        col_arg: &NumberOrArray,
+        two_arg: bool,
+        cell: CellReferenceIndex,
+    ) -> CalcResult {
+        // Normalize each index argument to a 2-D grid (scalars become 1x1) so we
+        // can broadcast them against each other with Excel's array rules while
+        // preserving orientation (a horizontal row-index array stays horizontal).
+        fn as_grid(v: &NumberOrArray) -> Vec<Vec<ArrayNode>> {
+            match v {
+                NumberOrArray::Number(f) => vec![vec![ArrayNode::Number(*f)]],
+                NumberOrArray::Array(a) => a.clone(),
+            }
+        }
+        let row_grid = as_grid(row_arg);
+        let col_grid = as_grid(col_arg);
+        if row_grid.is_empty()
+            || row_grid[0].is_empty()
+            || col_grid.is_empty()
+            || col_grid[0].is_empty()
+        {
+            return CalcResult::new_error(Error::VALUE, cell, "Empty index array".to_string());
+        }
+        let (rr, rc) = (row_grid.len(), row_grid[0].len());
+        let (cr, cc) = (col_grid.len(), col_grid[0].len());
+
+        // Broadcast dimensions: each must be 1 or equal to the max.
+        let out_rows = rr.max(cr);
+        let out_cols = rc.max(cc);
+        let ok_dim = |a: usize, b: usize| a == b || a == 1 || b == 1;
+        if !ok_dim(rr, cr) || !ok_dim(rc, cc) {
+            return CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Incompatible array shapes".to_string(),
+            );
+        }
+
+        // Materialize the data source once as a 2-D array so each lookup is cheap.
+        let data = match self.eval_to_array(data_node, cell) {
+            Ok(d) => d,
+            Err(e) => return e,
+        };
+        if data.is_empty() || data[0].is_empty() {
+            return CalcResult::new_error(Error::REF, cell, "Empty array".to_string());
+        }
+
+        let to_index = |node: &ArrayNode| -> Result<usize, CalcResult> {
+            match node {
+                ArrayNode::Number(f) => {
+                    if *f < 0.0 {
+                        Err(CalcResult::new_error(
+                            Error::VALUE,
+                            cell,
+                            "Argument must be >= 0".to_string(),
+                        ))
+                    } else {
+                        Ok(f.floor() as usize)
+                    }
+                }
+                ArrayNode::Error(e) => Err(CalcResult::new_error(e.clone(), cell, String::new())),
+                _ => Err(CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Expecting number".to_string(),
+                )),
+            }
+        };
+
+        let mut out: Vec<Vec<ArrayNode>> = Vec::with_capacity(out_rows);
+        for i in 0..out_rows {
+            let mut out_row: Vec<ArrayNode> = Vec::with_capacity(out_cols);
+            for j in 0..out_cols {
+                // Broadcast index: collapse a size-1 dimension to 0.
+                let rnode = &row_grid[if rr == 1 { 0 } else { i }][if rc == 1 { 0 } else { j }];
+                let cnode = &col_grid[if cr == 1 { 0 } else { i }][if cc == 1 { 0 } else { j }];
+                let row_num = match to_index(rnode) {
+                    Ok(n) => n,
+                    Err(e) => return e,
+                };
+                let col_num = match to_index(cnode) {
+                    Ok(n) => n,
+                    Err(e) => return e,
+                };
+                let (row_eff, col_eff) =
+                    index_effective_indices(data.len(), row_num, col_num, two_arg);
+                match index_from_array(&data, row_eff, col_eff, cell) {
+                    CalcResult::Error { error, .. } => out_row.push(ArrayNode::Error(error)),
+                    scalar => out_row.push(calc_result_to_array_node(scalar)),
+                }
+            }
+            out.push(out_row);
+        }
+        CalcResult::Array(out)
     }
 
     //     MATCH(lookup_value, lookup_array, [match_type])
