@@ -468,3 +468,26 @@ fn fn_db_misc() {
 
     assert_eq!(model._get_text("B1"), "$0.00");
 }
+
+#[test]
+fn xirr_ignores_trailing_blank_cells() {
+    // A fixed range (here A1:A6 / B1:B6) that is wider than the populated data
+    // leaves trailing blank cells. Those must be ignored, not coerced to
+    // (value 0, date 0) and rejected as a date before the start date.
+    let mut model = new_empty_model();
+    model._set("A1", "-1000");
+    model._set("B1", "44927"); // 2023-01-01
+    model._set("A2", "500");
+    model._set("B2", "45292"); // 2024-01-01
+    model._set("A3", "600");
+    model._set("B3", "45658"); // 2025-01-01
+    // A4:A6 and B4:B6 are intentionally left blank.
+
+    model._set("C1", "=XIRR(A1:A6, B1:B6)"); // padded range
+    model._set("C2", "=XIRR(A1:A3, B1:B3)"); // exact range
+    model.evaluate();
+
+    let xirr_padded = model._get_text("C1");
+    assert_ne!(xirr_padded, *"#NUM!", "XIRR errored on trailing blanks");
+    assert_eq!(xirr_padded, model._get_text("C2"));
+}
