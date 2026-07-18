@@ -1139,6 +1139,44 @@ pub(super) fn load_sheet<R: Read + std::io::Seek>(
             );
             data_row.insert(column_index, cell);
         }
+        // Second pass: fix up tail cells whose anchor arrived later in the XML.
+        // OOXML requires cells to be in ascending column order, but some writers
+        // (including Excel itself) occasionally write the array-formula anchor
+        // after its spill tail cells. When that happens the tail cells were
+        // processed before `array_cell` had an entry for them, so they became
+        // plain `NumberCell` / `BooleanCell` / etc. instead of `SpillCell`.
+        // We correct that here, converting any such cell to `SpillCell`.
+        if let Some(row_index) = row_index {
+            for (col, anchor) in &array_cell {
+                if col.0 != row_index {
+                    continue; // belongs to a different row
+                }
+                let col_index = col.1;
+                if let Some(existing) = data_row.get_mut(&col_index) {
+                    let needs_fix = !matches!(existing, Cell::SpillCell { a, .. } if *a == *anchor);
+                    if needs_fix {
+                        let spill_value = match existing {
+                            Cell::NumberCell { v, .. } => SpillValue::Number(*v),
+                            Cell::BooleanCell { v, .. } => SpillValue::Boolean(*v),
+                            Cell::SharedString { si, .. } => SpillValue::Text(
+                                shared_strings
+                                    .get(*si as usize)
+                                    .cloned()
+                                    .unwrap_or_default(),
+                            ),
+                            Cell::ErrorCell { ei, .. } => SpillValue::Error(ei.clone()),
+                            _ => SpillValue::Number(0.0),
+                        };
+                        let style = existing.get_style();
+                        *existing = Cell::SpillCell {
+                            v: spill_value,
+                            s: style,
+                            a: *anchor,
+                        };
+                    }
+                }
+            }
+        }
         if let Some(row_index) = row_index {
             sheet_data.insert(row_index, data_row);
         } else {

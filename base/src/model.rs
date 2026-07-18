@@ -101,6 +101,52 @@ pub(crate) enum CellState {
     Evaluating,
 }
 
+/// A single normalized criteria-cell value used as (part of) the grouping key
+/// for the *IFS aggregation index. Numbers are keyed by their raw bit pattern
+/// so the key is `Eq + Hash`; numeric strings are folded onto `Num` and other
+/// strings are lower-cased to mirror the case-insensitive equality semantics of
+/// `build_criteria`.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) enum IfsKeyPart {
+    Num(u64),
+    Str(String),
+    Bool(bool),
+}
+
+/// Identifies a memoized *IFS index: the sum/aggregate range plus every
+/// criteria range, each encoded as (sheet, left_row, left_col, right_row,
+/// right_col). Two calls with the same ranges (but possibly different criteria
+/// *values*) share one index.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct IfsCacheKey {
+    pub(crate) sum: (u32, i32, i32, i32, i32),
+    pub(crate) criteria: Vec<(u32, i32, i32, i32, i32)>,
+}
+
+/// Per-bucket aggregates for a group of rows that share the same criteria
+/// tuple. Holds enough to serve SUMIFS, AVERAGEIFS, MINIFS and MAXIFS.
+///
+/// `error` records the first error found in an aggregate cell of this bucket.
+/// Because equality criteria map every matching row onto exactly one bucket,
+/// a query that lands on a poisoned bucket must surface that error — matching
+/// the slow path, which returns the error when a matching row's cell is an
+/// error.
+#[derive(Clone, Default)]
+pub(crate) struct IfsBucket {
+    pub(crate) sum: f64,
+    pub(crate) count: f64,
+    pub(crate) min: f64,
+    pub(crate) max: f64,
+    pub(crate) error: Option<crate::expressions::token::Error>,
+}
+
+/// The materialized index for one `IfsCacheKey`: a map from criteria tuple to
+/// aggregates.
+#[derive(Clone)]
+pub(crate) struct IfsGroups {
+    pub(crate) groups: HashMap<Vec<IfsKeyPart>, IfsBucket>,
+}
+
 /// A parsed formula for a defined name
 #[derive(Clone)]
 pub(crate) enum ParsedDefinedName {
@@ -223,6 +269,14 @@ pub struct Model<'a> {
     /// Evaluated CF results per cell, keyed by (sheet_index, row, column).
     /// Rebuilt from scratch on every call to evaluate_conditional_formatting().
     pub(crate) cf_cache: HashMap<(u32, i32, i32), Vec<CfCellResult>>,
+    /// Memoized aggregation index for *IFS functions (SUMIFS/AVERAGEIFS/…).
+    /// Keyed by the sum range and the list of criteria ranges; the value groups
+    /// every row of those ranges by the tuple of its criteria-cell values so
+    /// that repeated calls that only differ in the criteria *values* become an
+    /// O(1) lookup instead of an O(rows) scan. Only equality criteria over
+    /// stable ranges are eligible; the cache is invalidated whenever the
+    /// evaluation state (`cells`) is cleared. See `ifs_aggregate`.
+    pub(crate) ifs_cache: HashMap<IfsCacheKey, IfsGroups>,
 }
 
 // FIXME: Maybe this should be the same as CellReference
@@ -1407,6 +1461,27 @@ impl<'a> Model<'a> {
             .get(&cell_reference.column)
     }
 
+    /// Reads a cell's value with a fast path for constants.
+    ///
+    /// A cell that holds no formula and is not a spill cell has no evaluation
+    /// side effects, so its value can be read directly — without cloning the
+    /// `Cell` or consulting the evaluation-state map that `evaluate_cell`
+    /// maintains. This matters in tight loops that read large data ranges many
+    /// times (e.g. the `*IFS` scans), where the per-call `Cell` clone in
+    /// `evaluate_cell` dominates. Formula and spill cells fall back to the full
+    /// `evaluate_cell` path so their evaluation still happens exactly once.
+    pub(crate) fn fetch_cell_value(&mut self, cell_reference: CellReferenceIndex) -> CalcResult {
+        match self.fetch_cell(cell_reference) {
+            None => return CalcResult::EmptyCell,
+            Some(cell) => {
+                if cell.get_formula().is_none() && !matches!(cell, Cell::SpillCell { .. }) {
+                    return self.get_cell_value(cell, cell_reference);
+                }
+            }
+        }
+        self.evaluate_cell(cell_reference)
+    }
+
     // Evaluates a cell and returns the value in the cell
     // FIXME: CalcResult cannot be Array or Range, should we have a different type?
     pub(crate) fn evaluate_cell(&mut self, cell_reference: CellReferenceIndex) -> CalcResult {
@@ -1722,6 +1797,7 @@ impl<'a> Model<'a> {
             spill_cells: Vec::new(),
             support: HashMap::new(),
             cf_cache: HashMap::new(),
+            ifs_cache: HashMap::new(),
         };
 
         model.parse_formulas();
@@ -3039,6 +3115,7 @@ impl<'a> Model<'a> {
         while retry && restart_count < max_restarts {
             retry = false;
             self.cells.clear();
+            self.ifs_cache.clear();
             self.support.clear();
             self.clear_variable_stack();
             self.clear_lambdas();

@@ -612,87 +612,55 @@ impl<'a> Model<'a> {
 
     /// SUMIFS(sum_range, criteria_range1, criteria1, [criteria_range2, criteria2], ...)
     pub(crate) fn fn_sumifs(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let mut total = 0.0;
-        let sum = |value| total += value;
-        if let Err(e) = self.apply_ifs(args, cell, sum) {
-            return e;
+        match self.ifs_aggregate(args, cell) {
+            Ok(bucket) => CalcResult::Number(bucket.sum),
+            Err(e) => e,
         }
-        CalcResult::Number(total)
     }
 
     pub(crate) fn fn_round(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 2 {
-            // Incorrect number of arguments
             return CalcResult::new_args_number_error(cell);
         }
-        let value = match self.get_number(&args[0], cell) {
-            Ok(f) => to_precision(f, 15),
-            Err(s) => return s,
-        };
         let number_of_digits = match self.get_number(&args[1], cell) {
-            Ok(f) => {
-                if f > 0.0 {
-                    f.floor()
-                } else {
-                    f.ceil()
-                }
-            }
+            Ok(f) => if f > 0.0 { f.floor() } else { f.ceil() },
             Err(s) => return s,
         };
         let scale = 10.0_f64.powf(number_of_digits);
-        CalcResult::Number((value * scale).round() / scale)
+        let op = move |v: f64| Ok((to_precision(v, 15) * scale).round() / scale);
+        self.apply_number_unary(&args[0], cell, op)
     }
 
     pub(crate) fn fn_roundup(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 2 {
             return CalcResult::new_args_number_error(cell);
         }
-        let value = match self.get_number(&args[0], cell) {
-            Ok(f) => to_precision(f, 15),
-            Err(s) => return s,
-        };
         let number_of_digits = match self.get_number(&args[1], cell) {
-            Ok(f) => {
-                if f > 0.0 {
-                    f.floor()
-                } else {
-                    f.ceil()
-                }
-            }
+            Ok(f) => if f > 0.0 { f.floor() } else { f.ceil() },
             Err(s) => return s,
         };
         let scale = 10.0_f64.powf(number_of_digits);
-        if value > 0.0 {
-            CalcResult::Number((value * scale).ceil() / scale)
-        } else {
-            CalcResult::Number((value * scale).floor() / scale)
-        }
+        let op = move |v: f64| {
+            let v = to_precision(v, 15);
+            Ok(if v > 0.0 { (v * scale).ceil() / scale } else { (v * scale).floor() / scale })
+        };
+        self.apply_number_unary(&args[0], cell, op)
     }
 
     pub(crate) fn fn_rounddown(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 2 {
             return CalcResult::new_args_number_error(cell);
         }
-        let value = match self.get_number(&args[0], cell) {
-            Ok(f) => to_precision(f, 15),
-            Err(s) => return s,
-        };
         let number_of_digits = match self.get_number(&args[1], cell) {
-            Ok(f) => {
-                if f > 0.0 {
-                    f.floor()
-                } else {
-                    f.ceil()
-                }
-            }
+            Ok(f) => if f > 0.0 { f.floor() } else { f.ceil() },
             Err(s) => return s,
         };
         let scale = 10.0_f64.powf(number_of_digits);
-        if value > 0.0 {
-            CalcResult::Number((value * scale).floor() / scale)
-        } else {
-            CalcResult::Number((value * scale).ceil() / scale)
-        }
+        let op = move |v: f64| {
+            let v = to_precision(v, 15);
+            Ok(if v > 0.0 { (v * scale).floor() / scale } else { (v * scale).ceil() / scale })
+        };
+        self.apply_number_unary(&args[0], cell, op)
     }
 
     // (number, divisor)

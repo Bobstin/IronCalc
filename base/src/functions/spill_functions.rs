@@ -192,7 +192,10 @@ impl<'a> Model<'a> {
         let num_rows = data.len();
         let num_cols = data[0].len();
 
-        let sort_index: usize = if args.len() >= 2 {
+        // An omitted optional argument (e.g. `SORT(arr, , -1)`) parses to
+        // `EmptyArgKind`; Excel treats it as "use the default", so we must not
+        // funnel it through `get_number`/`get_boolean` (which would #VALUE!).
+        let sort_index: usize = if args.len() >= 2 && !matches!(args[1], Node::EmptyArgKind) {
             match self.get_number(&args[1], cell) {
                 Ok(n) => {
                     let n = n as i64;
@@ -211,7 +214,7 @@ impl<'a> Model<'a> {
             1
         };
 
-        let ascending: bool = if args.len() >= 3 {
+        let ascending: bool = if args.len() >= 3 && !matches!(args[2], Node::EmptyArgKind) {
             match self.get_number(&args[2], cell) {
                 Ok(n) => match n as i32 {
                     1 => true,
@@ -230,7 +233,7 @@ impl<'a> Model<'a> {
             true
         };
 
-        let by_col: bool = if args.len() >= 4 {
+        let by_col: bool = if args.len() >= 4 && !matches!(args[3], Node::EmptyArgKind) {
             match self.get_boolean(&args[3], cell) {
                 Ok(b) => b,
                 Err(e) => return e,

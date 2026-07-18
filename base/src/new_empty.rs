@@ -695,6 +695,7 @@ impl<'a> Model<'a> {
             spill_cells: Vec::new(),
             support: HashMap::new(),
             cf_cache: HashMap::new(),
+            ifs_cache: HashMap::new(),
         };
         model.parse_formulas();
         model.evaluate_conditional_formatting();

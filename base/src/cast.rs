@@ -6,6 +6,7 @@ use crate::{
         types::CellReferenceIndex,
     },
     formatter::format::parse_formatted_number,
+    implicit_intersection::implicit_intersection,
     model::Model,
 };
 
@@ -265,12 +266,40 @@ impl<'a> Model<'a> {
             }
             CalcResult::EmptyCell | CalcResult::EmptyArg => Ok(0.0),
             error @ CalcResult::Error { .. } => Err(error),
-            CalcResult::Range { .. } => Err(CalcResult::Error {
-                error: Error::NIMPL,
-                origin: cell,
-                message: "Arrays not supported yet".to_string(),
-            }),
-            CalcResult::Array(_) | CalcResult::Lambda(_) => Err(CalcResult::Error {
+            CalcResult::Range { left, right } => {
+                // In a scalar context, apply implicit intersection: pick the cell on the
+                // same row (column range) or same column (row range) as the calling cell.
+                // This matches Excel's legacy behaviour for named ranges used as scalars.
+                match implicit_intersection(&cell, &Range { left, right }) {
+                    Some(cell_ref) => {
+                        let v = self.evaluate_cell(cell_ref);
+                        self.cast_to_number(v, cell)
+                    }
+                    None => Err(CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "Range cannot be coerced to a scalar (no implicit intersection)".to_string(),
+                    )),
+                }
+            }
+            CalcResult::Array(a) => {
+                // In a scalar context pick the first element [0][0], matching
+                // Excel's behaviour for computed arrays used as scalar arguments.
+                let first = a.into_iter().next().and_then(|r| r.into_iter().next());
+                match first {
+                    Some(ArrayNode::Number(f)) => Ok(f),
+                    Some(ArrayNode::Boolean(b)) => Ok(if b { 1.0 } else { 0.0 }),
+                    Some(ArrayNode::String(s)) => match self.cast_number(&s) {
+                        Some(f) => Ok(f),
+                        None => Err(CalcResult::new_error(Error::VALUE, cell,
+                            "Array element is not a number".to_string())),
+                    },
+                    Some(ArrayNode::Error(e)) => Err(CalcResult::new_error(e, cell,
+                        "Error in array element".to_string())),
+                    Some(ArrayNode::Empty) | None => Ok(0.0),
+                }
+            }
+            CalcResult::Lambda(_) => Err(CalcResult::Error {
                 error: Error::NIMPL,
                 origin: cell,
                 message: "Arrays not supported yet".to_string(),
@@ -322,12 +351,30 @@ impl<'a> Model<'a> {
             }
             CalcResult::EmptyCell | CalcResult::EmptyArg => Ok("".to_string()),
             error @ CalcResult::Error { .. } => Err(error),
-            CalcResult::Range { .. } => Err(CalcResult::Error {
-                error: Error::NIMPL,
-                origin: cell,
-                message: "Arrays not supported yet".to_string(),
-            }),
-            CalcResult::Array(_) | CalcResult::Lambda(_) => Err(CalcResult::Error {
+            CalcResult::Range { left, right } => {
+                match implicit_intersection(&cell, &Range { left, right }) {
+                    Some(cell_ref) => {
+                        let v = self.evaluate_cell(cell_ref);
+                        self.cast_to_string(v, cell)
+                    }
+                    None => Err(CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "Range cannot be coerced to a scalar (no implicit intersection)".to_string(),
+                    )),
+                }
+            }
+            CalcResult::Array(a) => {
+                let first = a.into_iter().next().and_then(|r| r.into_iter().next());
+                match first {
+                    Some(ArrayNode::String(s)) => Ok(s),
+                    Some(ArrayNode::Number(f)) => Ok(format!("{f}")),
+                    Some(ArrayNode::Boolean(b)) => Ok(if b { "TRUE".to_string() } else { "FALSE".to_string() }),
+                    Some(ArrayNode::Error(e)) => Err(CalcResult::new_error(e, cell, "Error in array element".to_string())),
+                    Some(ArrayNode::Empty) | None => Ok("".to_string()),
+                }
+            }
+            CalcResult::Lambda(_) => Err(CalcResult::Error {
                 error: Error::NIMPL,
                 origin: cell,
                 message: "Arrays not supported yet".to_string(),
@@ -371,12 +418,30 @@ impl<'a> Model<'a> {
             CalcResult::Boolean(b) => Ok(b),
             CalcResult::EmptyCell | CalcResult::EmptyArg => Ok(false),
             error @ CalcResult::Error { .. } => Err(error),
-            CalcResult::Range { .. } => Err(CalcResult::Error {
-                error: Error::NIMPL,
-                origin: cell,
-                message: "Arrays not supported yet".to_string(),
-            }),
-            CalcResult::Array(_) | CalcResult::Lambda(_) => Err(CalcResult::Error {
+            CalcResult::Range { left, right } => {
+                match implicit_intersection(&cell, &Range { left, right }) {
+                    Some(cell_ref) => {
+                        let v = self.evaluate_cell(cell_ref);
+                        self.cast_to_bool(v, cell)
+                    }
+                    None => Err(CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "Range cannot be coerced to a scalar (no implicit intersection)".to_string(),
+                    )),
+                }
+            }
+            CalcResult::Array(a) => {
+                let first = a.into_iter().next().and_then(|r| r.into_iter().next());
+                match first {
+                    Some(ArrayNode::Boolean(b)) => Ok(b),
+                    Some(ArrayNode::Number(f)) => Ok(f != 0.0),
+                    Some(ArrayNode::Error(e)) => Err(CalcResult::new_error(e, cell, "Error in array element".to_string())),
+                    Some(ArrayNode::Empty) | None => Ok(false),
+                    Some(ArrayNode::String(_)) => Err(CalcResult::new_error(Error::VALUE, cell, "Array element is not boolean".to_string())),
+                }
+            }
+            CalcResult::Lambda(_) => Err(CalcResult::Error {
                 error: Error::NIMPL,
                 origin: cell,
                 message: "Arrays not supported yet".to_string(),
