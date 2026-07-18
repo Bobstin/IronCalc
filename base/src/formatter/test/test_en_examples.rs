@@ -267,3 +267,33 @@ fn format_millions_scale_decimal() {
     assert_eq!(r2.text, "12.0");
     assert_eq!(r3.text, "987.65");
 }
+
+// Regression: an unquoted character that is not a format code (e.g. the "x" in
+// a multiple-of format "0.0x") must be printed as a literal, not rejected as
+// #VALUE!. Excel prints such characters verbatim.
+//
+// NOTE: letters that ARE date/time codes (d, m, y, h, s, g, e) remain ambiguous
+// in a numeric format and are out of scope here; this covers non-code letters
+// like "x" and "K", which is what real-world "0.0x"-style formats use.
+#[test]
+fn format_unquoted_literal_suffix() {
+    let locale = get_default_locale();
+
+    // Trailing single (non-date-code) letter after the number.
+    assert_eq!(format_number(2.2551782, "0.0x", locale).text, "2.3x");
+    assert_eq!(format_number(11.5, "0.0x", locale).text, "11.5x");
+    assert_eq!(format_number(0.0, "0.0x", locale).text, "0.0x");
+
+    // Leading literal letter, no error.
+    assert_eq!(format_number(42.0, "K0", locale).text, "K42");
+
+    // A literal space kept verbatim before a literal letter.
+    assert_eq!(format_number(1234.0, "#,##0 x", locale).text, "1,234 x");
+
+    // Negative value with a literal suffix uses the same (single) section.
+    assert_eq!(format_number(-3.0, "0.0x", locale).text, "-3.0x");
+
+    // A quoted literal must still behave identically.
+    assert_eq!(format_number(2.2551782, "0.0\"x\"", locale).text, "2.3x");
+}
+
