@@ -1007,15 +1007,25 @@ impl<'a> Model<'a> {
         };
         // Decimal points on dates are truncated
         let dates: Vec<f64> = dates.iter().map(|s| s.floor()).collect();
-        let values_count = values.len();
         // If values and dates contain a different number of values, XNPV returns the #NUM! error value.
-        if values_count != dates.len() {
+        if values.len() != dates.len() {
             return CalcResult::new_error(
                 Error::NUM,
                 cell,
                 "Values and dates must be the same length".to_string(),
             );
         }
+        // Ignore pairs whose date cell is blank. Reading a range that is wider
+        // than the populated data (e.g. a fixed `D:ABH` range over a shorter
+        // series) yields trailing empty cells, which coerce to (value 0, date
+        // 0). A real XIRR date is never serial 0 (1899-12-30), so a zero date
+        // marks such a blank pair; Excel skips these rather than erroring.
+        let (values, dates): (Vec<f64>, Vec<f64>) = values
+            .into_iter()
+            .zip(dates)
+            .filter(|&(_, d)| d != 0.0)
+            .unzip();
+        let values_count = values.len();
         if values_count == 0 {
             return CalcResult::new_error(Error::NUM, cell, "Not enough values".to_string());
         }
