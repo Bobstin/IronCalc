@@ -545,6 +545,11 @@ impl Lexer {
                     }
                     Token::General
                 }
+                // Excel prints an unquoted character that is not a format code as
+                // a literal (e.g. the trailing "x" in "0.0x", or "K"/"lbs"), so a
+                // printable, non-control character becomes a Literal rather than
+                // an error. Control characters remain illegal.
+                c if !c.is_control() => Token::Literal(c),
                 _ => {
                     self.set_error(&format!("Unexpected character: {x}"));
                     Token::ILLEGAL

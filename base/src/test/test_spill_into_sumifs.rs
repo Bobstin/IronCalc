@@ -145,3 +145,16 @@ fn index_with_array_row_arg_spills() {
     assert_eq!(model._get_text("D3"), "30");
     assert_eq!(model._get_text("E3"), "40");
 }
+
+#[test]
+fn text_with_literal_suffix() {
+    let mut model = new_empty_model();
+    model._set("A1", "2.2551782");
+    model._set("B1", r#"=TEXT(A1,"0.0x")"#); // literal 'x' after the number
+    model._set("B2", r#"=TEXT(A1,"0.0")"#); // plain, known-good
+    model.evaluate();
+    println!("B1 (0.0x) = {}", model._get_text("B1"));
+    println!("B2 (0.0)  = {}", model._get_text("B2"));
+    assert_eq!(model._get_text("B2"), "2.3");
+    assert_eq!(model._get_text("B1"), "2.3x");
+}
