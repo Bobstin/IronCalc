@@ -145,4 +145,3 @@ fn index_with_array_row_arg_spills() {
     assert_eq!(model._get_text("D3"), "30");
     assert_eq!(model._get_text("E3"), "40");
 }
-
