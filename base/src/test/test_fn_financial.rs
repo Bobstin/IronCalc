@@ -512,3 +512,23 @@ fn xirr_root_when_bracket_endpoints_share_sign() {
     let rate: f64 = r.parse().expect("numeric rate");
     assert!(rate > 0.0 && rate < 1.0, "unexpected root: {rate}");
 }
+
+#[test]
+fn xirr_multiple_roots_returns_nearest_to_guess() {
+    // Cash-flows with two IRRs (~0.25 and ~4.0). With the default guess 0.1
+    // Excel reports the root nearer the guess (~0.25), not the far one.
+    let mut model = new_empty_model();
+    model._set("A1", "-4000");
+    model._set("A2", "25000");
+    model._set("A3", "-25000");
+    model._set("B1", "45000");
+    model._set("B2", "45365");
+    model._set("B3", "45730");
+    model._set("C1", "=IFERROR(XIRR(A1:A3, B1:B3), -999)");   // default guess 0.1
+    model._set("C2", "=IFERROR(XIRR(A1:A3, B1:B3, 3.0), -999)"); // guess 3 -> far root
+    model.evaluate();
+    let near: f64 = model._get_text("C1").parse().expect("num");
+    assert!((near - 0.25).abs() < 0.01, "expected ~0.25, got {near}");
+    let far: f64 = model._get_text("C2").parse().expect("num");
+    assert!((far - 4.0).abs() < 0.05, "expected ~4.0 from guess 3, got {far}");
+}
