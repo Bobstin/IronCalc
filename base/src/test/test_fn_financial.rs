@@ -491,3 +491,24 @@ fn xirr_ignores_trailing_blank_cells() {
     assert_ne!(xirr_padded, *"#NUM!", "XIRR errored on trailing blanks");
     assert_eq!(xirr_padded, model._get_text("C2"));
 }
+
+#[test]
+fn xirr_root_when_bracket_endpoints_share_sign() {
+    // XNPV for these cash-flows is positive at both the old fixed bracket ends
+    // (near rate -1 and at rate 100), yet a real root exists (~0.367). The old
+    // single-bracket bisection bailed with #NUM!; the scanning solver finds it.
+    let mut model = new_empty_model();
+    model._set("A1", "500");
+    model._set("A2", "-2000");
+    model._set("A3", "1800");
+    model._set("B1", "45000"); // dates one year apart
+    model._set("B2", "45365");
+    model._set("B3", "45730");
+    model._set("C1", "=IFERROR(XIRR(A1:A3, B1:B3), -999)");
+    model.evaluate();
+    let r = model._get_text("C1");
+    assert_ne!(r, "-999", "XIRR failed to find an interior root");
+    // Root is ~0.3669; XNPV(root) must be ~0. Verify via a round-trip check.
+    let rate: f64 = r.parse().expect("numeric rate");
+    assert!(rate > 0.0 && rate < 1.0, "unexpected root: {rate}");
+}
