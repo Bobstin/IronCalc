@@ -221,40 +221,67 @@ pub(crate) fn compute_xirr(
     if let Ok(f) = compute_xirr_newton_raphson(values, dates, guess) {
         return Ok(f);
     };
-    // We try bisection
-    let max_iterations = 50;
-    let eps = 1e-8;
-    // This will miss 0's very close to -1
-    let x1 = -0.9999;
-    let x2 = 100.0;
-    let f1 = compute_xnpv(x1, values, dates)?;
-    let f2 = compute_xnpv(x2, values, dates)?;
-    if f1 * f2 > 0.0 {
-        // The root is not within the limits (or there are two roots)
-        // We try Newton-Raphson above the upper limit
-        // (we cannot go to the left of -1)
-        if let Ok(f) = compute_xirr_newton_raphson(values, dates, 200.0) {
-            return Ok(f);
-        };
-        return Err((Error::NUM, "Failed to converge".to_string()));
+
+    // Newton-Raphson failed to converge (the XNPV curve can be almost flat over
+    // most of the rate axis and plunge steeply through zero in a narrow band, so
+    // a fixed starting guess wanders). Fall back to bracketed bisection, but do
+    // not assume the endpoints straddle the root: scan the interval (-1, +inf)
+    // for a subinterval where XNPV changes sign, then bisect inside it. This
+    // finds roots that a single [-0.9999, 100] bracket misses when both ends
+    // share a sign.
+    let eps = 1e-9;
+
+    // Sample points across the feasible rate range. Denser near -1 and 0 where
+    // financial roots usually sit; a few large values catch high-rate roots.
+    let mut samples: Vec<f64> = Vec::new();
+    // From just above -1 up to 0, geometrically spaced.
+    let mut r = -0.9999;
+    while r < 0.0 {
+        samples.push(r);
+        // step grows as we move away from the -1 pole
+        r += (r + 1.0).abs() * 0.05 + 0.001;
+    }
+    // From 0 upward.
+    for k in 0..=200 {
+        samples.push(k as f64 * 0.5); // 0, 0.5, 1.0, ... 100
     }
 
-    let (mut rtb, mut dx) = if f1 < 0.0 {
-        (x1, x2 - x1)
-    } else {
-        (x2, x1 - x2)
-    };
-
-    for _ in 1..max_iterations {
-        dx *= 0.5;
-        let x_mid = rtb + dx;
-        let f_mid = compute_xnpv(x_mid, values, dates)?;
-        if f_mid <= 0.0 {
-            rtb = x_mid;
+    let mut prev_x = samples[0];
+    let mut prev_f = compute_xnpv(prev_x, values, dates)?;
+    for &x in &samples[1..] {
+        let f = match compute_xnpv(x, values, dates) {
+            Ok(v) => v,
+            Err(_) => {
+                // Skip points where XNPV is not finite; keep scanning.
+                prev_x = x;
+                prev_f = f64::NAN;
+                continue;
+            }
+        };
+        if prev_f.is_finite() && (prev_f == 0.0 || prev_f * f < 0.0) {
+            // Sign change (or exact hit) in [prev_x, x]: bisect here.
+            if prev_f == 0.0 {
+                return Ok(prev_x);
+            }
+            let (mut lo, mut hi) = (prev_x, x);
+            let mut f_lo = prev_f;
+            for _ in 0..100 {
+                let mid = 0.5 * (lo + hi);
+                let f_mid = compute_xnpv(mid, values, dates)?;
+                if f_mid.abs() < eps || (hi - lo).abs() < eps {
+                    return Ok(mid);
+                }
+                if f_lo * f_mid < 0.0 {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                    f_lo = f_mid;
+                }
+            }
+            return Ok(0.5 * (lo + hi));
         }
-        if f_mid.abs() < eps || dx.abs() < eps {
-            return Ok(x_mid);
-        }
+        prev_x = x;
+        prev_f = f;
     }
 
     Err((Error::NUM, "Failed to converge".to_string()))
