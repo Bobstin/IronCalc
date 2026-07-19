@@ -222,67 +222,61 @@ pub(crate) fn compute_xirr(
         return Ok(f);
     };
 
-    // Newton-Raphson failed to converge (the XNPV curve can be almost flat over
+    // Newton-Raphson failed to converge. The XNPV curve can be almost flat over
     // most of the rate axis and plunge steeply through zero in a narrow band, so
-    // a fixed starting guess wanders). Fall back to bracketed bisection, but do
-    // not assume the endpoints straddle the root: scan the interval (-1, +inf)
-    // for a subinterval where XNPV changes sign, then bisect inside it. This
-    // finds roots that a single [-0.9999, 100] bracket misses when both ends
-    // share a sign.
+    // a fixed starting guess wanders. Fall back to a scan: sample XNPV on a fine
+    // uniform grid over the feasible range (-1, +inf), collect every
+    // sign-change subinterval, bisect each to a root, and return the root
+    // *nearest the guess* — mirroring Excel, which reports the root its
+    // Newton iteration from `guess` lands on when several exist.
     let eps = 1e-9;
+    // Grid from just above the -1 pole out to a high rate. 0.001 spacing
+    // resolves narrow roots; points where XNPV overflows near the pole are
+    // skipped so they never fabricate a spurious sign change.
+    let x_lo = -0.999_999;
+    let x_hi = 100.0;
+    let steps = 101_000_i64; // ~0.001 spacing
+    let dx = (x_hi - x_lo) / steps as f64;
 
-    // Sample points across the feasible rate range. Denser near -1 and 0 where
-    // financial roots usually sit; a few large values catch high-rate roots.
-    let mut samples: Vec<f64> = Vec::new();
-    // From just above -1 up to 0, geometrically spaced.
-    let mut r = -0.9999;
-    while r < 0.0 {
-        samples.push(r);
-        // step grows as we move away from the -1 pole
-        r += (r + 1.0).abs() * 0.05 + 0.001;
-    }
-    // From 0 upward.
-    for k in 0..=200 {
-        samples.push(k as f64 * 0.5); // 0, 0.5, 1.0, ... 100
-    }
+    let mut best: Option<f64> = None;
+    let consider = |root: f64, best: &mut Option<f64>| match *best {
+        Some(b) if (b - guess).abs() <= (root - guess).abs() => {}
+        _ => *best = Some(root),
+    };
 
-    let mut prev_x = samples[0];
-    let mut prev_f = compute_xnpv(prev_x, values, dates)?;
-    for &x in &samples[1..] {
-        let f = match compute_xnpv(x, values, dates) {
-            Ok(v) => v,
-            Err(_) => {
-                // Skip points where XNPV is not finite; keep scanning.
-                prev_x = x;
-                prev_f = f64::NAN;
-                continue;
-            }
-        };
-        if prev_f.is_finite() && (prev_f == 0.0 || prev_f * f < 0.0) {
-            // Sign change (or exact hit) in [prev_x, x]: bisect here.
-            if prev_f == 0.0 {
-                return Ok(prev_x);
-            }
-            let (mut lo, mut hi) = (prev_x, x);
-            let mut f_lo = prev_f;
-            for _ in 0..100 {
-                let mid = 0.5 * (lo + hi);
-                let f_mid = compute_xnpv(mid, values, dates)?;
-                if f_mid.abs() < eps || (hi - lo).abs() < eps {
-                    return Ok(mid);
+    let mut prev_x = x_lo;
+    let mut prev_f = compute_xnpv(prev_x, values, dates).ok();
+    for k in 1..=steps {
+        let x = x_lo + dx * k as f64;
+        let f = compute_xnpv(x, values, dates).ok();
+        if let (Some(pf), Some(cf)) = (prev_f, f) {
+            if pf == 0.0 {
+                consider(prev_x, &mut best);
+            } else if pf * cf < 0.0 {
+                // Bisect within [prev_x, x].
+                let (mut lo, mut hi, mut f_lo) = (prev_x, x, pf);
+                for _ in 0..100 {
+                    let mid = 0.5 * (lo + hi);
+                    let f_mid = compute_xnpv(mid, values, dates)?;
+                    if f_mid.abs() < eps || (hi - lo).abs() < eps {
+                        break;
+                    }
+                    if f_lo * f_mid < 0.0 {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                        f_lo = f_mid;
+                    }
                 }
-                if f_lo * f_mid < 0.0 {
-                    hi = mid;
-                } else {
-                    lo = mid;
-                    f_lo = f_mid;
-                }
+                consider(0.5 * (lo + hi), &mut best);
             }
-            return Ok(0.5 * (lo + hi));
         }
         prev_x = x;
         prev_f = f;
     }
 
-    Err((Error::NUM, "Failed to converge".to_string()))
+    match best {
+        Some(root) => Ok(root),
+        None => Err((Error::NUM, "Failed to converge".to_string())),
+    }
 }
