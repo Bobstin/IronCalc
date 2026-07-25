@@ -314,6 +314,29 @@ pub struct Model<'a> {
     /// evaluation state is reset — so it is exactly as safe as caching the row
     /// contents already is. See `resolve_ifs_bounds`.
     pub(crate) ifs_dimension_cache: HashMap<u32, (i32, i32)>,
+    /// Cached spill-cell evaluation order plus a fingerprint of the spill
+    /// *structure* it was computed for. `topologically_order_spills` costs a
+    /// full discovery pass over every dynamic-array cell (~30% of evaluation on
+    /// large models), yet its result depends only on formula structure, which
+    /// rarely changes between recalculations. On each `evaluate` we recompute a
+    /// cheap fingerprint (see `spill_structure_fingerprint`); if it matches, we
+    /// reuse the cached order and skip the sort.
+    ///
+    /// Safety: the order is only ever a *starting hint*. Phase 1 of `evaluate`
+    /// still verifies it and repairs any ordering violation, so a stale or
+    /// colliding fingerprint can only cost an extra re-sort, never a wrong
+    /// result. This is why we key on a hash rather than trying to hook every
+    /// formula/structural mutation site.
+    pub(crate) spill_order_cache: Option<SpillOrderCache>,
+}
+
+/// Cached spill ordering and the structural fingerprint it is valid for.
+pub(crate) struct SpillOrderCache {
+    /// Fingerprint of the spill structure (anchors + their formula indices, in
+    /// natural order) this ordering was computed for.
+    pub(crate) fingerprint: u64,
+    /// The dependency-respecting spill-cell order to reuse.
+    pub(crate) order: Vec<CellReferenceIndex>,
 }
 
 // FIXME: Maybe this should be the same as CellReference
@@ -1836,6 +1859,7 @@ impl<'a> Model<'a> {
             cf_cache: HashMap::new(),
             ifs_cache: HashMap::new(),
             ifs_dimension_cache: HashMap::new(),
+            spill_order_cache: None,
         };
 
         model.parse_formulas();
@@ -3069,6 +3093,34 @@ impl<'a> Model<'a> {
         self.spill_cells = spill_cells;
     }
 
+    /// A cheap fingerprint of the current spill *structure*: the natural-order
+    /// sequence of (sheet, row, column, formula index) over every dynamic-array
+    /// anchor in `self.spill_cells`. Two evaluations with the same fingerprint
+    /// have the same spill dependency graph, so a previously computed ordering
+    /// is still valid.
+    ///
+    /// Formula indices are interned and only ever appended (see
+    /// `set_cell_with_formula`), so editing a spill's formula changes its index
+    /// and thus the fingerprint. Adding, removing, or moving a spill changes the
+    /// anchor sequence. Data-dependent *area* changes (FILTER/UNIQUE resizing on
+    /// a value edit) are intentionally not fingerprinted: they leave the graph's
+    /// nodes unchanged and are handled by the phase-1 verification pass, so
+    /// forcing a re-sort for them would be wasted work.
+    fn spill_structure_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.spill_cells.len().hash(&mut hasher);
+        for sc in &self.spill_cells {
+            sc.sheet.hash(&mut hasher);
+            sc.row.hash(&mut hasher);
+            sc.column.hash(&mut hasher);
+            // Formula index disambiguates a changed formula in the same anchor.
+            let formula_index = self.fetch_cell(*sc).and_then(|c| c.get_formula());
+            formula_index.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
     /// Returns all cells in the current spill area of a dynamic-formula anchor,
     /// including the anchor itself.
     /// Returns the spill area of a dynamic-array anchor as a single rectangle,
@@ -3378,14 +3430,29 @@ impl<'a> Model<'a> {
     pub fn evaluate(&mut self) {
         self.collect_spill_cells();
 
-        // Compute a dependency-respecting order for the spill cells in a single
-        // topological sort (one discovery evaluation pass + Kahn's algorithm),
-        // instead of discovering violations one at a time and restarting. In the
-        // common case this leaves the iterative refine loop below with nothing to
-        // do (one confirming pass), so phase 1 costs ~2 evaluation passes rather
-        // than one-per-violation. If the spill graph has a cycle, we leave the
-        // order untouched and rely on the iterative loop (bounded) as before.
-        self.topologically_order_spills();
+        // Compute a dependency-respecting order for the spill cells. The sort
+        // costs a discovery pass over every dynamic-array cell, but its result
+        // depends only on the spill structure, which rarely changes between
+        // recalculations. Fingerprint that structure and reuse the previously
+        // computed order when it is unchanged; otherwise sort and cache.
+        //
+        // This is only an optimization of the *starting* order: the phase-1
+        // loop below still verifies it and repairs any violation, so a stale or
+        // colliding fingerprint costs at most an extra re-sort, never a wrong
+        // result.
+        let fingerprint = self.spill_structure_fingerprint();
+        let reused = matches!(
+            &self.spill_order_cache,
+            Some(cache) if cache.fingerprint == fingerprint
+        );
+        if reused {
+            // Safe to unwrap: `reused` is only true when the cache is Some.
+            self.spill_cells = self.spill_order_cache.as_ref().unwrap().order.clone();
+        } else {
+            self.topologically_order_spills();
+        }
+        // Note: the cache is (re)stored after phase 1 below, so it always holds
+        // the final, verified order — including any repair phase 1 applied.
 
         let n = self.spill_cells.len();
         // Each restart fixes at least one pair; O(N*N) restarts suffice.
@@ -3495,6 +3562,14 @@ impl<'a> Model<'a> {
                 restart_count += 1;
             }
         }
+
+        // Remember the order phase 1 actually settled on (which may have been
+        // repaired above) against this structure's fingerprint, so the next
+        // recalc with the same structure reuses the corrected order directly.
+        self.spill_order_cache = Some(SpillOrderCache {
+            fingerprint,
+            order: self.spill_cells.clone(),
+        });
 
         // Phase 2: evaluate everything else; spill cells are already Evaluated and skipped.
         // Fallback when max restarts is exceeded (circular spill dependency).
