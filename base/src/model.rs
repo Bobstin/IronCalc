@@ -305,6 +305,15 @@ pub struct Model<'a> {
     /// stable ranges are eligible; the cache is invalidated whenever the
     /// evaluation state (`cells`) is cleared. See `ifs_aggregate`.
     pub(crate) ifs_cache: HashMap<IfsCacheKey, IfsGroups>,
+    /// Memoized worksheet dimension (max_row, max_column) per sheet, used only
+    /// to clamp whole-column/whole-row open references in the *IFS bound
+    /// resolver. `Worksheet::dimension()` recomputes by scanning every populated
+    /// cell, so calling it once per SUMIFS over a large table (the model has
+    /// ~95k such calls against a 7.9k-row sheet) dominated evaluation. Shares the
+    /// lifetime and invalidation of `ifs_cache` — both are cleared whenever the
+    /// evaluation state is reset — so it is exactly as safe as caching the row
+    /// contents already is. See `resolve_ifs_bounds`.
+    pub(crate) ifs_dimension_cache: HashMap<u32, (i32, i32)>,
 }
 
 // FIXME: Maybe this should be the same as CellReference
@@ -1826,6 +1835,7 @@ impl<'a> Model<'a> {
             support: HashMap::new(),
             cf_cache: HashMap::new(),
             ifs_cache: HashMap::new(),
+            ifs_dimension_cache: HashMap::new(),
         };
 
         model.parse_formulas();
@@ -3466,6 +3476,7 @@ impl<'a> Model<'a> {
             retry = false;
             self.cells.clear();
             self.ifs_cache.clear();
+            self.ifs_dimension_cache.clear();
             self.support.clear();
             self.clear_variable_stack();
             self.clear_lambdas();
