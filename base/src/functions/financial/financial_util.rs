@@ -247,10 +247,55 @@ impl XnpvCurve {
 // 3. Say (d_max, v_max) are the pair where d_max is the largest date,
 //    then if v_max and v_0 have different signs, it's guaranteed there is a zero
 // The algorithm needs to be improved but it works so far in all practical cases
+
+/// Configuration for XIRR's grid-scan fallback (used only when Newton-Raphson
+/// from the caller's guess fails to converge).
+///
+/// The scan samples XNPV on a uniform grid `[x_lo, x_hi]` of `steps`
+/// subintervals, brackets every sign change, and bisects to a root. The
+/// defaults span just above the `-1` pole out to a high rate at ~0.001 spacing;
+/// they are tuned to resolve the narrow, steep roots that arbitrary workbooks
+/// can produce and should be left alone unless the caller knows its cash-flow
+/// domain. A narrower range or coarser grid is faster but can miss or misplace
+/// roots, so overriding is opt-in.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct XirrGrid {
+    /// Lowest rate sampled (just above the `-1` singularity by default).
+    pub x_lo: f64,
+    /// Highest rate sampled.
+    pub x_hi: f64,
+    /// Number of subintervals; grid spacing is `(x_hi - x_lo) / steps`.
+    pub steps: i64,
+}
+
+impl Default for XirrGrid {
+    fn default() -> Self {
+        // These values define the out-of-the-box XIRR behavior; changing them
+        // changes results for workbooks that hit the fallback. See the struct
+        // docs before tuning.
+        XirrGrid {
+            x_lo: -0.999_999,
+            x_hi: 100.0,
+            steps: 101_000, // ~0.001 spacing
+        }
+    }
+}
+
 pub(crate) fn compute_xirr(
     values: &[f64],
     dates: &[f64],
     guess: f64,
+) -> Result<f64, (Error, String)> {
+    compute_xirr_with_grid(values, dates, guess, XirrGrid::default())
+}
+
+/// XIRR with an explicit fallback-grid configuration. `compute_xirr` is the
+/// same call with `XirrGrid::default()`.
+pub(crate) fn compute_xirr_with_grid(
+    values: &[f64],
+    dates: &[f64],
+    guess: f64,
+    grid: XirrGrid,
 ) -> Result<f64, (Error, String)> {
     if guess <= -1.0 {
         return Err((Error::VALUE, "Rate initial guess must be > -1".to_string()));
@@ -275,12 +320,10 @@ pub(crate) fn compute_xirr(
     // *nearest the guess* — mirroring Excel, which reports the root its
     // Newton iteration from `guess` lands on when several exist.
     let eps = 1e-9;
-    // Grid from just above the -1 pole out to a high rate. 0.001 spacing
-    // resolves narrow roots; points where XNPV overflows near the pole are
-    // skipped so they never fabricate a spurious sign change.
-    let x_lo = -0.999_999;
-    let x_hi = 100.0;
-    let steps = 101_000_i64; // ~0.001 spacing
+    // Grid from just above the -1 pole out to a high rate; points where XNPV
+    // overflows near the pole are skipped so they never fabricate a spurious
+    // sign change. See `XirrGrid` for the meaning of these bounds.
+    let XirrGrid { x_lo, x_hi, steps } = grid;
     let dx = (x_hi - x_lo) / steps as f64;
 
     let mut best: Option<f64> = None;
@@ -323,5 +366,67 @@ pub(crate) fn compute_xirr(
     match best {
         Some(root) => Ok(root),
         None => Err((Error::NUM, "Failed to converge".to_string())),
+    }
+}
+
+#[cfg(test)]
+mod xirr_grid_tests {
+    use super::{compute_xirr, compute_xirr_with_grid, XirrGrid};
+
+    // A series + guess that deterministically forces the grid-scan fallback:
+    // the widely-spaced dates give large time exponents, so `(1 + guess)^t` at
+    // this large guess overflows to +inf on Newton-Raphson's very first XNPV
+    // evaluation. Newton bails immediately and the grid scan takes over. The
+    // series has an interior root just above rate 0 (XNPV is +100 at r=0 and
+    // trends negative), well inside the default grid.
+    fn fallback_series() -> (Vec<f64>, Vec<f64>, f64) {
+        let values = vec![-1000.0, 500.0, 600.0];
+        let dates = vec![1.0, 50_000.0, 100_000.0]; // ~137 and ~274 year exponents
+        let guess = 1000.0; // (1+1000)^137 == inf -> Newton fails -> fallback
+        (values, dates, guess)
+    }
+
+    #[test]
+    fn default_grid_matches_explicit_default() {
+        let (values, dates, guess) = fallback_series();
+        let implicit = compute_xirr(&values, &dates, guess);
+        let explicit = compute_xirr_with_grid(&values, &dates, guess, XirrGrid::default());
+        // Byte-identical: the public entry point is exactly the default-grid call.
+        assert_eq!(implicit, explicit);
+        // And this series really does reach a root via the fallback.
+        assert!(implicit.is_ok(), "expected a root, got {implicit:?}");
+    }
+
+    #[test]
+    fn default_grid_values_are_unchanged() {
+        // Pin the documented defaults so a change is a conscious decision.
+        let g = XirrGrid::default();
+        assert_eq!(g.x_lo, -0.999_999);
+        assert_eq!(g.x_hi, 100.0);
+        assert_eq!(g.steps, 101_000);
+    }
+
+    #[test]
+    fn override_grid_is_honored() {
+        let (values, dates, guess) = fallback_series();
+        // The root is a small positive rate. A grid restricted to deeply
+        // negative rates cannot bracket it, so the override must change the
+        // outcome — proving the parameter is threaded into the scan and not
+        // ignored in favor of the hardcoded range.
+        let degenerate = XirrGrid {
+            x_lo: -0.999_999,
+            x_hi: -0.9,
+            steps: 10,
+        };
+        let narrow = compute_xirr_with_grid(&values, &dates, guess, degenerate);
+        let default = compute_xirr(&values, &dates, guess);
+        assert!(
+            default.is_ok(),
+            "default grid should find the root: {default:?}"
+        );
+        assert!(
+            narrow.is_err(),
+            "a grid that excludes the root must not find one, got {narrow:?}"
+        );
     }
 }
