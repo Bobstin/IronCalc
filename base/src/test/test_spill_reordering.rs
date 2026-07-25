@@ -111,3 +111,48 @@ fn spill_order_cache_rebuilds_on_formula_change() {
     assert_eq!(model._get_text("E1"), "10");
     assert_eq!(model._get_text("C1"), "10"); // now E1 = 10
 }
+
+// The verify fast path may skip the ordering-violation scan on a warm cache hit
+// only when the spill area/dependency rectangles are unchanged. A spill whose
+// *size* depends on a cell value (SEQUENCE(n)) keeps the same formula — hence
+// the same structure fingerprint and an order-cache hit — yet can grow across a
+// recalc. If growth is not detected, a stale order could leave a dependent spill
+// reading a region that is only written later. This test grows such a spill and
+// asserts the result stays correct, proving the rectangle change is detected and
+// the scan re-runs.
+#[test]
+fn verify_cache_falls_back_when_spill_grows() {
+    let mut model = new_empty_model();
+    // A1 controls the height of a SEQUENCE spill anchored at A3 (spills down
+    // column A from A3). B1 sums a slice of column A that the spill grows into.
+    model._set("A1", "2"); // initial SEQUENCE height
+    model._set("A3", "=SEQUENCE(A1)"); // spills A3:A(2+height-1)
+    // C1 reads a fixed window A3:A8 of the spill; its value must reflect however
+    // many SEQUENCE rows currently fall in that window.
+    model._set("C1", "=SUM(A3:A8)");
+
+    // Height 2 -> A3=1, A4=2 ; sum = 3.
+    model.evaluate();
+    assert_eq!(model._get_text("A3"), "1");
+    assert_eq!(model._get_text("A4"), "2");
+    assert_eq!(model._get_text("C1"), "3");
+
+    // Re-evaluate unchanged: warm hit, verify fast path may skip the scan.
+    model.evaluate();
+    assert_eq!(model._get_text("C1"), "3");
+
+    // Grow the spill via a *value* change (same formula => same fingerprint =>
+    // order-cache hit). SEQUENCE(5) now spills A3:A7 = 1..5; sum of A3:A8 = 15.
+    // The spill area rectangle changed, so verification must re-run and the
+    // result must update.
+    model.set_user_input(0, 1, 1, "5".to_string()).unwrap(); // A1 = 5
+    model.evaluate();
+    assert_eq!(model._get_text("A3"), "1");
+    assert_eq!(model._get_text("A7"), "5");
+    assert_eq!(model._get_text("C1"), "15");
+
+    // Shrink it back down; must track the change again.
+    model.set_user_input(0, 1, 1, "2".to_string()).unwrap(); // A1 = 2
+    model.evaluate();
+    assert_eq!(model._get_text("C1"), "3");
+}
