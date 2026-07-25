@@ -240,6 +240,81 @@ impl XnpvCurve {
         }
         Err((Error::NUM, "Failed to converge".to_string()))
     }
+
+    /// Fallback 1: restart Newton-Raphson from a spread of seeds across the
+    /// feasible rate range, collect every root reached, and return the one
+    /// nearest `guess`. Returns `None` if no seed converges.
+    ///
+    /// The seeds span `(-1, +1)` at 0.01 spacing (the same net LibreOffice uses);
+    /// combined with Newton's local convergence this reaches the roots that a
+    /// single fixed-guess start misses, while being far cheaper than the grid
+    /// scan. Nearest-to-guess selection matches Excel's multi-root behavior.
+    fn seed_scan_nearest(&self, guess: f64) -> Option<f64> {
+        let mut best: Option<f64> = None;
+        for i in 0..199 {
+            let seed = -0.99 + 0.01 * i as f64;
+            if let Ok(root) = self.newton_raphson(seed) {
+                match best {
+                    Some(b) if (b - guess).abs() <= (root - guess).abs() => {}
+                    _ => best = Some(root),
+                }
+            }
+        }
+        best
+    }
+
+    /// Fallback 2: exhaustive uniform grid scan. Sample XNPV over `grid`, bracket
+    /// every sign change, bisect each to a root, and return the root nearest
+    /// `guess`. Used only when the seed scan finds nothing. Points where XNPV
+    /// overflows near the `-1` pole are skipped so they never fabricate a
+    /// spurious sign change.
+    fn grid_scan_nearest(&self, guess: f64, grid: XirrGrid) -> Result<f64, (Error, String)> {
+        let eps = 1e-9;
+        let XirrGrid { x_lo, x_hi, steps } = grid;
+        let dx = (x_hi - x_lo) / steps as f64;
+
+        let mut best: Option<f64> = None;
+        let consider = |root: f64, best: &mut Option<f64>| match *best {
+            Some(b) if (b - guess).abs() <= (root - guess).abs() => {}
+            _ => *best = Some(root),
+        };
+
+        let mut prev_x = x_lo;
+        let mut prev_f = self.value(prev_x).ok();
+        for k in 1..=steps {
+            let x = x_lo + dx * k as f64;
+            let f = self.value(x).ok();
+            if let (Some(pf), Some(cf)) = (prev_f, f) {
+                if pf == 0.0 {
+                    consider(prev_x, &mut best);
+                } else if pf * cf < 0.0 {
+                    // Bisect within [prev_x, x].
+                    let (mut lo, mut hi, mut f_lo) = (prev_x, x, pf);
+                    for _ in 0..100 {
+                        let mid = 0.5 * (lo + hi);
+                        let f_mid = self.value(mid)?;
+                        if f_mid.abs() < eps || (hi - lo).abs() < eps {
+                            break;
+                        }
+                        if f_lo * f_mid < 0.0 {
+                            hi = mid;
+                        } else {
+                            lo = mid;
+                            f_lo = f_mid;
+                        }
+                    }
+                    consider(0.5 * (lo + hi), &mut best);
+                }
+            }
+            prev_x = x;
+            prev_f = f;
+        }
+
+        match best {
+            Some(root) => Ok(root),
+            None => Err((Error::NUM, "Failed to converge".to_string())),
+        }
+    }
 }
 
 // NOTES:
@@ -304,98 +379,37 @@ pub(crate) fn compute_xirr_with_grid(
     if values.iter().all(|&x| x >= 0.0) || values.iter().all(|&x| x <= 0.0) {
         return Err((Error::NUM, "Failed to converge".to_string()));
     }
-    // Build the XNPV curve once: XIRR evaluates it at up to ~10^5 rates below,
-    // and the per-cash-flow time exponents are constant across all of them.
+    // Build the XNPV curve once: XIRR evaluates it at many rates below, and the
+    // per-cash-flow time exponents are constant across all of them.
     let curve = XnpvCurve::new(values, dates);
 
+    // Primary: Newton-Raphson from the caller's guess. Converges in a handful of
+    // iterations for the overwhelming majority of cash-flow series.
     if let Ok(f) = curve.newton_raphson(guess) {
         return Ok(f);
-    };
-
-    // Newton-Raphson failed to converge. The XNPV curve can be almost flat over
-    // most of the rate axis and plunge steeply through zero in a narrow band, so
-    // a fixed starting guess wanders. Fall back to a scan: sample XNPV on a fine
-    // uniform grid over the feasible range (-1, +inf), collect every
-    // sign-change subinterval, bisect each to a root, and return the root
-    // *nearest the guess* — mirroring Excel, which reports the root its
-    // Newton iteration from `guess` lands on when several exist.
-    let eps = 1e-9;
-    // Grid from just above the -1 pole out to a high rate; points where XNPV
-    // overflows near the pole are skipped so they never fabricate a spurious
-    // sign change. See `XirrGrid` for the meaning of these bounds.
-    let XirrGrid { x_lo, x_hi, steps } = grid;
-    let dx = (x_hi - x_lo) / steps as f64;
-
-    let mut best: Option<f64> = None;
-    let consider = |root: f64, best: &mut Option<f64>| match *best {
-        Some(b) if (b - guess).abs() <= (root - guess).abs() => {}
-        _ => *best = Some(root),
-    };
-
-    let mut prev_x = x_lo;
-    let mut prev_f = curve.value(prev_x).ok();
-    for k in 1..=steps {
-        let x = x_lo + dx * k as f64;
-        let f = curve.value(x).ok();
-        if let (Some(pf), Some(cf)) = (prev_f, f) {
-            if pf == 0.0 {
-                consider(prev_x, &mut best);
-            } else if pf * cf < 0.0 {
-                // Bisect within [prev_x, x].
-                let (mut lo, mut hi, mut f_lo) = (prev_x, x, pf);
-                for _ in 0..100 {
-                    let mid = 0.5 * (lo + hi);
-                    let f_mid = curve.value(mid)?;
-                    if f_mid.abs() < eps || (hi - lo).abs() < eps {
-                        break;
-                    }
-                    if f_lo * f_mid < 0.0 {
-                        hi = mid;
-                    } else {
-                        lo = mid;
-                        f_lo = f_mid;
-                    }
-                }
-                consider(0.5 * (lo + hi), &mut best);
-            }
-        }
-        prev_x = x;
-        prev_f = f;
     }
 
-    match best {
-        Some(root) => Ok(root),
-        None => Err((Error::NUM, "Failed to converge".to_string())),
+    // Fallback 1 — seed scan. Newton from a fixed guess wanders when the XNPV
+    // curve is nearly flat over most of the rate axis and plunges steeply through
+    // zero in a narrow band. Restart Newton from a spread of seeds, collect every
+    // root reached, and return the one nearest the guess (Excel reports the root
+    // its iteration from `guess` lands on when several exist). This is the same
+    // strategy LibreOffice uses and resolves essentially all real-world series at
+    // a fraction of the cost of the exhaustive grid scan below.
+    if let Some(root) = curve.seed_scan_nearest(guess) {
+        return Ok(root);
     }
+
+    // Fallback 2 — exhaustive grid scan (rare). For a root so narrow that no seed
+    // in fallback 1 lands in its basin, sample XNPV on a fine uniform grid,
+    // bracket every sign change, bisect each to a root, and again take the root
+    // nearest the guess. Grid bounds/resolution are configurable via `XirrGrid`.
+    curve.grid_scan_nearest(guess, grid)
 }
 
 #[cfg(test)]
 mod xirr_grid_tests {
-    use super::{compute_xirr, compute_xirr_with_grid, XirrGrid};
-
-    // A series + guess that deterministically forces the grid-scan fallback:
-    // the widely-spaced dates give large time exponents, so `(1 + guess)^t` at
-    // this large guess overflows to +inf on Newton-Raphson's very first XNPV
-    // evaluation. Newton bails immediately and the grid scan takes over. The
-    // series has an interior root just above rate 0 (XNPV is +100 at r=0 and
-    // trends negative), well inside the default grid.
-    fn fallback_series() -> (Vec<f64>, Vec<f64>, f64) {
-        let values = vec![-1000.0, 500.0, 600.0];
-        let dates = vec![1.0, 50_000.0, 100_000.0]; // ~137 and ~274 year exponents
-        let guess = 1000.0; // (1+1000)^137 == inf -> Newton fails -> fallback
-        (values, dates, guess)
-    }
-
-    #[test]
-    fn default_grid_matches_explicit_default() {
-        let (values, dates, guess) = fallback_series();
-        let implicit = compute_xirr(&values, &dates, guess);
-        let explicit = compute_xirr_with_grid(&values, &dates, guess, XirrGrid::default());
-        // Byte-identical: the public entry point is exactly the default-grid call.
-        assert_eq!(implicit, explicit);
-        // And this series really does reach a root via the fallback.
-        assert!(implicit.is_ok(), "expected a root, got {implicit:?}");
-    }
+    use super::{compute_xirr, compute_xirr_with_grid, XirrGrid, XnpvCurve};
 
     #[test]
     fn default_grid_values_are_unchanged() {
@@ -407,26 +421,59 @@ mod xirr_grid_tests {
     }
 
     #[test]
-    fn override_grid_is_honored() {
-        let (values, dates, guess) = fallback_series();
-        // The root is a small positive rate. A grid restricted to deeply
-        // negative rates cannot bracket it, so the override must change the
-        // outcome — proving the parameter is threaded into the scan and not
-        // ignored in favor of the hardcoded range.
+    fn compute_xirr_equals_explicit_default_grid() {
+        // The public entry point is exactly the default-grid call.
+        let values = vec![500.0, -2000.0, 1800.0];
+        let dates = vec![45000.0, 45365.0, 45730.0];
+        let guess = 0.1;
+        assert_eq!(
+            compute_xirr(&values, &dates, guess),
+            compute_xirr_with_grid(&values, &dates, guess, XirrGrid::default()),
+        );
+    }
+
+    // The grid config is threaded into the last-resort grid scan. Test that scan
+    // directly (fallback 1, the seed scan, otherwise resolves these roots first):
+    // a grid restricted to deeply negative rates cannot bracket a positive root,
+    // whereas the default grid can — proving the parameter is honored, not
+    // ignored in favor of a hardcoded range.
+    #[test]
+    fn grid_bounds_are_honored() {
+        // Two roots (~0.25 and ~4.0); both positive.
+        let values = vec![-4000.0, 25000.0, -25000.0];
+        let dates = vec![45000.0, 45365.0, 45730.0];
+        let curve = XnpvCurve::new(&values, &dates);
+        let guess = 0.1;
+
+        let default = curve.grid_scan_nearest(guess, XirrGrid::default());
+        assert!(default.is_ok(), "default grid should find a root: {default:?}");
+
         let degenerate = XirrGrid {
             x_lo: -0.999_999,
             x_hi: -0.9,
             steps: 10,
         };
-        let narrow = compute_xirr_with_grid(&values, &dates, guess, degenerate);
-        let default = compute_xirr(&values, &dates, guess);
-        assert!(
-            default.is_ok(),
-            "default grid should find the root: {default:?}"
-        );
+        let narrow = curve.grid_scan_nearest(guess, degenerate);
         assert!(
             narrow.is_err(),
-            "a grid that excludes the root must not find one, got {narrow:?}"
+            "a grid excluding the roots must find none, got {narrow:?}"
         );
+    }
+
+    // The seed scan (fallback 1) returns the root nearest the guess among the
+    // roots its seeds reach — not merely the first seed to converge. For a
+    // two-root series (~0.25 and ~4.0) with guess 0.1, it must pick ~0.25.
+    //
+    // Note the far root (~4.0) is reached in normal use by the *primary*
+    // Newton-from-guess step (see `xirr_multiple_roots_returns_nearest_to_guess`,
+    // which drives it through the public entry with guess 3.0), or by the grid
+    // scan; the seed spread itself covers (-0.99, +0.99).
+    #[test]
+    fn seed_scan_selects_nearest_reachable_root() {
+        let values = vec![-4000.0, 25000.0, -25000.0];
+        let dates = vec![45000.0, 45365.0, 45730.0];
+        let curve = XnpvCurve::new(&values, &dates);
+        let near = curve.seed_scan_nearest(0.1).expect("a root");
+        assert!((near - 0.25).abs() < 0.01, "expected ~0.25, got {near}");
     }
 }
