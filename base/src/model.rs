@@ -3436,7 +3436,7 @@ impl<'a> Model<'a> {
     /// so their spilled values are available before other cells read them, then
     /// every remaining cell is evaluated.
     pub fn evaluate(&mut self) {
-        self.collect_spill_cells();
+        crate::profiling::phase("collect_spill_cells", || self.collect_spill_cells());
 
         // Compute a dependency-respecting order for the spill cells. The sort
         // costs a discovery pass over every dynamic-array cell, but its result
@@ -3457,11 +3457,14 @@ impl<'a> Model<'a> {
             // Safe to unwrap: `reused` is only true when the cache is Some.
             self.spill_cells = self.spill_order_cache.as_ref().unwrap().order.clone();
         } else {
-            self.topologically_order_spills();
+            crate::profiling::phase("spill_topological_sort", || {
+                self.topologically_order_spills()
+            });
         }
         // Note: the cache is (re)stored after phase 1 below, so it always holds
         // the final, verified order — including any repair phase 1 applied.
 
+        let spill_phase = crate::profiling::PhaseTimer::new("phase1_spill_ordering");
         let n = self.spill_cells.len();
         // Each restart fixes at least one pair; O(N*N) restarts suffice.
         let max_restarts = n * n + 1;
@@ -3612,17 +3615,26 @@ impl<'a> Model<'a> {
             verified_deps: final_deps,
         });
 
+        // The spill-ordering loop above has finished; stop its timer before
+        // the main pass so the phases don't overlap.
+        drop(spill_phase);
+
         // Phase 2: evaluate everything else; spill cells are already Evaluated and skipped.
         // Fallback when max restarts is exceeded (circular spill dependency).
-        let all_cells = self.get_all_cells();
-        for cell in all_cells {
-            self.evaluate_cell(CellReferenceIndex {
-                sheet: cell.index,
-                row: cell.row,
-                column: cell.column,
-            });
+        {
+            let _phase2 = crate::profiling::PhaseTimer::new("phase2_all_cells");
+            let all_cells = self.get_all_cells();
+            for cell in all_cells {
+                self.evaluate_cell(CellReferenceIndex {
+                    sheet: cell.index,
+                    row: cell.row,
+                    column: cell.column,
+                });
+            }
         }
-        self.evaluate_conditional_formatting();
+        crate::profiling::phase("conditional_formatting", || {
+            self.evaluate_conditional_formatting()
+        });
     }
 
     /// Removes the content of every cell in the range but leaves the style.

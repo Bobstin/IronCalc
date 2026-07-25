@@ -15,6 +15,8 @@ readme = "README.md"
 # Compiles the engine with a mocked clock so tests can pin NOW()/TODAY()
 # to the timestamp stored in a workbook's METADATA sheet (see `mock_time.rs`).
 mock_time = ["ironcalc_base/mock_time"]
+# Enables the evaluation profiler in the base engine.
+profiling = ["ironcalc_base/profiling"]
 
 [dependencies]
 zip = "0.6"
