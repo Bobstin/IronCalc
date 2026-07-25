@@ -71,12 +71,22 @@ fn ifs_cell_key(value: &CalcResult) -> Option<IfsKeyPart> {
 
 /// Returns the grouping-key part for a *criterion target* when — and only when —
 /// it is a plain equality criterion. Any comparison operator (`<`, `>`, `<=`,
-/// `>=`, `<>`), wildcard (`*`, `?`), error literal or empty target returns
-/// `None`, which forces the caller onto the exact slow path. The accepted forms
-/// mirror the `else` (equality) branch of `build_criteria`.
+/// `>=`, `<>`), wildcard (`*`, `?`), or error literal returns `None`, which
+/// forces the caller onto the exact slow path. The accepted forms mirror the
+/// `else` (equality) branch of `build_criteria`.
+///
+/// An *empty* criterion target (e.g. `SUMIFS(sum, rng, D$48)` where `D$48` is
+/// blank) folds onto the numeric-zero key: `build_criteria` maps an empty
+/// criterion to `result_is_equal_to_empty`, which matches exactly the cells a
+/// `Number(0.0)` criterion would (`|value| < f64::EPSILON`) — and `ifs_cell_key`
+/// keys those same cells as `Num(0.0)`. This keeps the common actuarial pattern
+/// (thousands of SUMIFS over a 7.9k-row table whose lookup key is a blank header
+/// cell) on the O(1) index instead of a full per-row scan. See the unit tests
+/// `sumifs_empty_criterion_*` for the equivalence.
 fn ifs_equality_key(value: &CalcResult, locale: &crate::locale::Locale) -> Option<IfsKeyPart> {
     match value {
         CalcResult::Number(f) => Some(IfsKeyPart::Num(f.to_bits())),
+        CalcResult::EmptyCell | CalcResult::EmptyArg => Some(IfsKeyPart::Num(0.0f64.to_bits())),
         CalcResult::Boolean(b) => Some(IfsKeyPart::Bool(*b)),
         CalcResult::String(s) => {
             // Reject any comparison-operator prefix; those are not equality.
