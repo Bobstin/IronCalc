@@ -177,3 +177,33 @@ fn test_fn_sumifs_empty_criterion_large_fast_path() {
 
     assert_eq!(model._get_text("A1"), expected.to_string());
 }
+
+// Whole-column open references (B:B, C:C) must be clamped to the used range,
+// not scanned to row 1,048,576, and must give the same answer whether the
+// dimension is computed fresh or served from the memoized ifs_dimension_cache.
+// Two SUMIFS over the same sheet exercise the cache miss then hit.
+#[test]
+fn test_fn_sumifs_whole_column_reference_clamped() {
+    let mut model = new_empty_model();
+    let mut expected_a = 0i64;
+    let mut expected_b = 0i64;
+    for i in 1..=200 {
+        model._set(&format!("B{i}"), &i.to_string());
+        let c = i % 4;
+        model._set(&format!("C{i}"), &c.to_string());
+        if c == 1 {
+            expected_a += i as i64;
+        }
+        if c == 2 {
+            expected_b += i as i64;
+        }
+    }
+    // Two calls, same sheet: first populates ifs_dimension_cache, second hits it.
+    model._set("A1", "=SUMIFS(B:B,C:C,1)");
+    model._set("A2", "=SUMIFS(B:B,C:C,2)");
+
+    model.evaluate();
+
+    assert_eq!(model._get_text("A1"), expected_a.to_string());
+    assert_eq!(model._get_text("A2"), expected_b.to_string());
+}
