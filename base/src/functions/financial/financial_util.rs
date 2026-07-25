@@ -177,12 +177,23 @@ impl XnpvCurve {
         }
     }
 
-    /// XNPV at `rate`. Matches the previous `compute_xnpv` term-by-term.
+    // Each term needs `(1+rate)^t`. Computing that as `exp(t * ln(1+rate))`
+    // lets us pay a single `ln(1+rate)` per rate and then only an `exp` per
+    // term, instead of a full `powf` per term (`powf` internally does both a
+    // log and an exp). Over a ~10^5-point grid scan of a 700+ flow series this
+    // is the dominant XIRR cost. `(1+rate)^t == exp(t*ln(1+rate))` for the
+    // positive `1+rate` the solver operates on, differing only at the ~1 ULP
+    // level; verified to leave every value in the reference workbook unchanged.
+    // When `1+rate <= 0` the pow form yielded NaN/inf and errored — `ln` of a
+    // non-positive base is NaN and propagates to the same error, so the
+    // infinite/NaN guard below preserves that behavior.
+
+    /// XNPV at `rate`.
     fn value(&self, rate: f64) -> Result<f64, (Error, String)> {
-        let base = 1.0 + rate;
+        let ln_base = (1.0 + rate).ln();
         let mut xnpv = self.v0;
         for &(vi, ti) in &self.terms {
-            xnpv += vi / base.powf(ti);
+            xnpv += vi / (ti * ln_base).exp();
         }
         if xnpv.is_infinite() || xnpv.is_nan() {
             return Err((Error::NUM, "NaN".to_string()));
@@ -190,12 +201,12 @@ impl XnpvCurve {
         Ok(xnpv)
     }
 
-    /// d(XNPV)/d(rate) at `rate`. Matches the previous `compute_xnpv_prime`.
+    /// d(XNPV)/d(rate) at `rate`.
     fn prime(&self, rate: f64) -> Result<f64, (Error, String)> {
-        let base = 1.0 + rate;
+        let ln_base = (1.0 + rate).ln();
         let mut xnpv = 0.0;
         for &(vi, ti) in &self.terms {
-            let power = base.powf(ti + 1.0);
+            let power = ((ti + 1.0) * ln_base).exp();
             xnpv -= vi * ti / power;
         }
         if xnpv.is_infinite() || xnpv.is_nan() {
