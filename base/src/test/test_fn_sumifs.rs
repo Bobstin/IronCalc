@@ -127,3 +127,53 @@ fn test_apply_ifs_date_criterion_respects_locale() {
     assert_eq!(model._get_text("A3"), *"7");
     assert_eq!(model._get_text("A4"), *"1");
 }
+
+// An empty criterion target (a blank referenced cell) must match exactly the
+// numeric-zero cells of the criteria range — the semantics of
+// `result_is_equal_to_empty`. This is the actuarial pattern that dominates the
+// Universal model: SUMIFS whose lookup key is a blank header cell. The fix
+// makes the fast index path recognize the empty criterion; this test pins the
+// result so the fast/slow paths cannot diverge.
+#[test]
+fn test_fn_sumifs_empty_criterion_small_slow_path() {
+    let mut model = new_empty_model();
+    // Criterion cell E1 is left blank -> empty criterion.
+    // Sum B where C == (empty). Empty matches numeric 0 only.
+    model._set("B1", "10");
+    model._set("C1", "0"); // matches empty
+    model._set("B2", "20");
+    model._set("C2", "5"); // no match
+    model._set("B3", "30");
+    model._set("C3", "0"); // matches empty
+    model._set("B4", "40");
+    model._set("C4", ""); // blank criteria cell: NOT numeric 0 -> no match
+    model._set("A1", "=SUMIFS(B1:B4,C1:C4,E1)");
+
+    model.evaluate();
+
+    // 10 + 30 = 40 (only the numeric-zero rows)
+    assert_eq!(model._get_text("A1"), *"40");
+}
+
+// Same semantics but over a >= IFS_INDEX_MIN_ROWS (64) range so the evaluation
+// takes the memoized fast-index path. The answer must equal the slow path's.
+#[test]
+fn test_fn_sumifs_empty_criterion_large_fast_path() {
+    let mut model = new_empty_model();
+    // 100 rows. Row i: B = i, C = i % 3 (so C==0 on rows 3,6,9,...).
+    let mut expected = 0i64;
+    for i in 1..=100 {
+        model._set(&format!("B{i}"), &i.to_string());
+        let c = i % 3;
+        model._set(&format!("C{i}"), &c.to_string());
+        if c == 0 {
+            expected += i as i64;
+        }
+    }
+    // F1 left blank -> empty criterion; matches C==0 rows.
+    model._set("A1", "=SUMIFS(B1:B100,C1:C100,F1)");
+
+    model.evaluate();
+
+    assert_eq!(model._get_text("A1"), expected.to_string());
+}
