@@ -3371,7 +3371,7 @@ impl<'a> Model<'a> {
         //   IRONCALC_SPILL_STATS -> one pass + spill dependency-composition stats
         let trace = std::env::var("IRONCALC_TRACE").is_ok();
         let t_start = std::time::Instant::now();
-        self.collect_spill_cells();
+        crate::profiling::phase("collect_spill_cells", || self.collect_spill_cells());
         if trace {
             eprintln!(
                 "[eval] collect_spill_cells: {} spill cells in {:.2}s",
@@ -3454,8 +3454,11 @@ impl<'a> Model<'a> {
         // do (one confirming pass), so phase 1 costs ~2 evaluation passes rather
         // than one-per-violation. If the spill graph has a cycle, we leave the
         // order untouched and rely on the iterative loop (bounded) as before.
-        self.topologically_order_spills();
+        crate::profiling::phase("spill_topological_sort", || {
+            self.topologically_order_spills()
+        });
 
+        let spill_phase = crate::profiling::PhaseTimer::new("phase1_spill_ordering");
         let n = self.spill_cells.len();
         // Each restart fixes at least one pair; O(N*N) restarts suffice.
         let max_restarts = n * n + 1;
@@ -3572,60 +3575,69 @@ impl<'a> Model<'a> {
             );
         }
 
+        // The spill-ordering loop above has finished; stop its timer before
+        // the main pass so the phases don't overlap.
+        drop(spill_phase);
+
         // Phase 2: evaluate everything else; spill cells are already Evaluated and skipped.
         // Fallback when max restarts is exceeded (circular spill dependency).
-        let all_cells = self.get_all_cells();
-        let total = all_cells.len();
-        let t_phase2 = std::time::Instant::now();
-        let mut done = 0usize;
-        let mut cur_sheet: i32 = -1;
-        for cell in all_cells {
-            if trace {
-                if cell.index as i32 != cur_sheet {
-                    cur_sheet = cell.index as i32;
-                    eprintln!(
-                        "[eval] phase 2: entering sheet {} at {}/{} cells, {:.2}s",
-                        cell.index,
-                        done,
-                        total,
-                        t_start.elapsed().as_secs_f64()
-                    );
+        {
+            let _phase2 = crate::profiling::PhaseTimer::new("phase2_all_cells");
+            let all_cells = self.get_all_cells();
+            let total = all_cells.len();
+            let t_phase2 = std::time::Instant::now();
+            let mut done = 0usize;
+            let mut cur_sheet: i32 = -1;
+            for cell in all_cells {
+                if trace {
+                    if cell.index as i32 != cur_sheet {
+                        cur_sheet = cell.index as i32;
+                        eprintln!(
+                            "[eval] phase 2: entering sheet {} at {}/{} cells, {:.2}s",
+                            cell.index,
+                            done,
+                            total,
+                            t_start.elapsed().as_secs_f64()
+                        );
+                    }
+                    if done % 100_000 == 0 && done > 0 {
+                        eprintln!(
+                            "[eval] phase 2: {}/{} cells, {:.2}s (phase2 {:.2}s)",
+                            done,
+                            total,
+                            t_start.elapsed().as_secs_f64(),
+                            t_phase2.elapsed().as_secs_f64()
+                        );
+                    }
                 }
-                if done % 100_000 == 0 && done > 0 {
-                    eprintln!(
-                        "[eval] phase 2: {}/{} cells, {:.2}s (phase2 {:.2}s)",
-                        done,
-                        total,
-                        t_start.elapsed().as_secs_f64(),
-                        t_phase2.elapsed().as_secs_f64()
-                    );
-                }
+                self.evaluate_cell(CellReferenceIndex {
+                    sheet: cell.index,
+                    row: cell.row,
+                    column: cell.column,
+                });
+                done += 1;
             }
-            self.evaluate_cell(CellReferenceIndex {
-                sheet: cell.index,
-                row: cell.row,
-                column: cell.column,
-            });
-            done += 1;
+            if trace {
+                eprintln!(
+                    "[eval] phase 2 done: {} cells in {:.2}s (total {:.2}s)",
+                    total,
+                    t_phase2.elapsed().as_secs_f64(),
+                    t_start.elapsed().as_secs_f64()
+                );
+                use crate::functions::statistical::if_ifs::{
+                    IFS_FAST_HITS, IFS_INDEX_BUILDS, IFS_SLOW_SCANS,
+                };
+                eprintln!(
+                    "[ifs] fast_hits={} index_builds={} slow_scans={}",
+                    IFS_FAST_HITS.load(std::sync::atomic::Ordering::Relaxed),
+                    IFS_INDEX_BUILDS.load(std::sync::atomic::Ordering::Relaxed),
+                    IFS_SLOW_SCANS.load(std::sync::atomic::Ordering::Relaxed),
+                );
+            }
         }
-        if trace {
-            eprintln!(
-                "[eval] phase 2 done: {} cells in {:.2}s (total {:.2}s)",
-                total,
-                t_phase2.elapsed().as_secs_f64(),
-                t_start.elapsed().as_secs_f64()
-            );
-            use crate::functions::statistical::if_ifs::{
-                IFS_FAST_HITS, IFS_INDEX_BUILDS, IFS_SLOW_SCANS,
-            };
-            eprintln!(
-                "[ifs] fast_hits={} index_builds={} slow_scans={}",
-                IFS_FAST_HITS.load(std::sync::atomic::Ordering::Relaxed),
-                IFS_INDEX_BUILDS.load(std::sync::atomic::Ordering::Relaxed),
-                IFS_SLOW_SCANS.load(std::sync::atomic::Ordering::Relaxed),
-            );
-        }
-        self.evaluate_conditional_formatting();
+        crate::profiling::phase("conditional_formatting", || {
+            self.evaluate_conditional_formatting()
+        });
         if trace {
             eprintln!(
                 "[eval] conditional formatting done, total {:.2}s",

@@ -54,6 +54,7 @@ mod cut_paste;
 pub(crate) mod functions;
 mod implicit_intersection;
 mod model;
+pub mod profiling;
 mod styles;
 mod tz;
 mod units;

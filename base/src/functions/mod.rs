@@ -2302,6 +2302,22 @@ impl<'a> Model<'a> {
         args: &[Node],
         cell: CellReferenceIndex,
     ) -> CalcResult {
+        // Time each function invocation (inclusive of nested calls) under its
+        // `Debug` name, e.g. "Offset", "Indirect", "Sumifs". The name closure
+        // only runs when the `profiling` feature is enabled — a normal build
+        // calls `evaluate_function_inner` directly with no overhead.
+        crate::profiling::time_fn(
+            || format!("{kind:?}"),
+            || self.evaluate_function_inner(kind, args, cell),
+        )
+    }
+
+    fn evaluate_function_inner(
+        &mut self,
+        kind: &Function,
+        args: &[Node],
+        cell: CellReferenceIndex,
+    ) -> CalcResult {
         match kind {
             Function::And => self.fn_and(args, cell),
             Function::False => self.fn_false(args, cell),

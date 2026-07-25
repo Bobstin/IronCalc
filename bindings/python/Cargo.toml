@@ -20,6 +20,9 @@ bitcode = "0.6.8"
 [features]
 extension-module = ["pyo3/extension-module"]
 default = ["extension-module"]
+# Enables the IronCalc evaluation profiler (phase + per-function timings),
+# exposed on PyModel via get_profiling_report()/reset_profiling().
+profiling = ["xlsx/profiling"]
 
 [build-dependencies]
 pyo3-build-config = "0.27.2"

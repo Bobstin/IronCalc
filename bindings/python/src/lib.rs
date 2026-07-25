@@ -118,6 +118,21 @@ impl PyModel {
         self.model.evaluate()
     }
 
+    /// Returns the evaluation profiling report as a formatted string.
+    ///
+    /// Only meaningful when the extension was built with the `profiling`
+    /// feature (`maturin develop --release --features profiling`); otherwise
+    /// returns a notice that profiling is disabled. Call `reset_profiling()`
+    /// before `evaluate()` to time a single evaluation in isolation.
+    pub fn get_profiling_report(&self) -> String {
+        xlsx::base::profiling::report()
+    }
+
+    /// Clears all accumulated profiling counters (phases + per-function stats).
+    pub fn reset_profiling(&self) {
+        xlsx::base::profiling::reset()
+    }
+
     // Set values
 
     /// Set an input
