@@ -223,7 +223,7 @@ pub(crate) enum CellOrRange {
 
 /// An inclusive rectangle on one sheet, used to reason about spill areas and
 /// cell dependencies with O(1) intersection tests during spill ordering.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct SpillRect {
     sheet: u32,
     r1: i32,
@@ -337,6 +337,14 @@ pub(crate) struct SpillOrderCache {
     pub(crate) fingerprint: u64,
     /// The dependency-respecting spill-cell order to reuse.
     pub(crate) order: Vec<CellReferenceIndex>,
+    /// Spill area + dependency rectangles (indexed parallel to `order`) captured
+    /// when this order was last verified conflict-free. On a warm hit these are
+    /// cheaply recomputed and compared: if they are unchanged the order is still
+    /// provably conflict-free and the (expensive) violation scan is skipped; if
+    /// anything differs — e.g. a FILTER/UNIQUE spill resized, or a volatile
+    /// reference inside a spill now reads elsewhere — the full scan re-runs.
+    pub(crate) verified_areas: Vec<Option<SpillRect>>,
+    pub(crate) verified_deps: Vec<Vec<SpillRect>>,
 }
 
 // FIXME: Maybe this should be the same as CellReference
@@ -3460,6 +3468,11 @@ impl<'a> Model<'a> {
         let mut retry = true;
         let mut restart_count = 0;
 
+        // The area/dependency snapshots from the final (settled) pass, kept so
+        // they can be cached for the next evaluation's verify fast path.
+        let mut final_areas: Vec<Option<SpillRect>> = Vec::new();
+        let mut final_deps: Vec<Vec<SpillRect>> = Vec::new();
+
         while retry && restart_count < max_restarts {
             retry = false;
             self.cells.clear();
@@ -3488,7 +3501,8 @@ impl<'a> Model<'a> {
             }
 
             // Snapshot area + dependency rectangles for every spill cell (in the
-            // current order).
+            // current order). Cheap: reads the already-populated support map and
+            // cached spill dimensions.
             let areas: Vec<Option<SpillRect>> = self
                 .spill_cells
                 .iter()
@@ -3500,75 +3514,102 @@ impl<'a> Model<'a> {
                 .map(|&sc| self.support_rects(sc))
                 .collect();
 
-            // (#4) Per-sheet bounding boxes: union of all area rects and of all
-            // dependency rects. A dependency can only read an area if it hits the
-            // area bbox; an area can only be read if it hits the dependency bbox.
-            let mut area_bbox: HashMap<u32, SpillRect> = HashMap::new();
-            for a in areas.iter().flatten() {
-                area_bbox
-                    .entry(a.sheet)
-                    .and_modify(|b| b.extend(a))
-                    .or_insert(*a);
-            }
-            let mut dep_bbox: HashMap<u32, SpillRect> = HashMap::new();
-            for ds in &deps {
-                for d in ds {
-                    dep_bbox
-                        .entry(d.sheet)
-                        .and_modify(|b| b.extend(d))
-                        .or_insert(*d);
-                }
-            }
+            // Verify fast path: if we reused a cached order and, on this first
+            // pass, the freshly computed rectangles are identical to those
+            // captured when that order was last verified conflict-free, then the
+            // order is still conflict-free — the (relatively expensive) violation
+            // scan cannot find anything and is skipped. Any value-dependent change
+            // that could invalidate the order (a FILTER/UNIQUE spill resizing, a
+            // volatile reference inside a spill reading elsewhere) changes a
+            // rectangle and falls through to the full scan below.
+            let verified_unchanged = reused
+                && restart_count == 0
+                && self.spill_order_cache.as_ref().is_some_and(|c| {
+                    c.verified_areas == areas && c.verified_deps == deps
+                });
 
-            // A spill cell is a candidate "reader" only if one of its deps hits the
-            // area bbox; a spill area is a candidate "target" only if it hits the
-            // dep bbox. Everything else cannot participate in a reorder.
-            let is_reader: Vec<bool> = deps
-                .iter()
-                .map(|ds| {
-                    ds.iter()
-                        .any(|d| area_bbox.get(&d.sheet).is_some_and(|b| d.intersects(b)))
-                })
-                .collect();
-            let is_target: Vec<bool> = areas
-                .iter()
-                .map(|a| {
-                    a.as_ref()
-                        .is_some_and(|a| dep_bbox.get(&a.sheet).is_some_and(|b| a.intersects(b)))
-                })
-                .collect();
-
-            // Find the first ordering violation among the interacting spills:
-            // smallest i whose area is read by some earlier reader j (< i); move i
-            // just before that j.
-            let mut violation: Option<(usize, usize)> = None;
-            'outer: for i in 0..self.spill_cells.len() {
-                if !is_target[i] {
-                    continue;
+            if !verified_unchanged {
+                // (#4) Per-sheet bounding boxes: union of all area rects and of
+                // all dependency rects. A dependency can only read an area if it
+                // hits the area bbox; an area can only be read if it hits the
+                // dependency bbox.
+                let mut area_bbox: HashMap<u32, SpillRect> = HashMap::new();
+                for a in areas.iter().flatten() {
+                    area_bbox
+                        .entry(a.sheet)
+                        .and_modify(|b| b.extend(a))
+                        .or_insert(*a);
                 }
-                let Some(area_i) = areas[i] else { continue };
-                for j in 0..i {
-                    if is_reader[j] && deps[j].iter().any(|d| d.intersects(&area_i)) {
-                        violation = Some((i, j));
-                        break 'outer;
+                let mut dep_bbox: HashMap<u32, SpillRect> = HashMap::new();
+                for ds in &deps {
+                    for d in ds {
+                        dep_bbox
+                            .entry(d.sheet)
+                            .and_modify(|b| b.extend(d))
+                            .or_insert(*d);
                     }
                 }
+
+                // A spill cell is a candidate "reader" only if one of its deps
+                // hits the area bbox; a spill area is a candidate "target" only if
+                // it hits the dep bbox. Everything else cannot participate in a
+                // reorder.
+                let is_reader: Vec<bool> = deps
+                    .iter()
+                    .map(|ds| {
+                        ds.iter()
+                            .any(|d| area_bbox.get(&d.sheet).is_some_and(|b| d.intersects(b)))
+                    })
+                    .collect();
+                let is_target: Vec<bool> = areas
+                    .iter()
+                    .map(|a| {
+                        a.as_ref().is_some_and(|a| {
+                            dep_bbox.get(&a.sheet).is_some_and(|b| a.intersects(b))
+                        })
+                    })
+                    .collect();
+
+                // Find the first ordering violation among the interacting spills:
+                // smallest i whose area is read by some earlier reader j (< i);
+                // move i just before that j.
+                let mut violation: Option<(usize, usize)> = None;
+                'outer: for i in 0..self.spill_cells.len() {
+                    if !is_target[i] {
+                        continue;
+                    }
+                    let Some(area_i) = areas[i] else { continue };
+                    for j in 0..i {
+                        if is_reader[j] && deps[j].iter().any(|d| d.intersects(&area_i)) {
+                            violation = Some((i, j));
+                            break 'outer;
+                        }
+                    }
+                }
+
+                if let Some((i, j)) = violation {
+                    let moved = self.spill_cells.remove(i);
+                    self.spill_cells.insert(j, moved);
+                    retry = true;
+                    restart_count += 1;
+                }
             }
 
-            if let Some((i, j)) = violation {
-                let moved = self.spill_cells.remove(i);
-                self.spill_cells.insert(j, moved);
-                retry = true;
-                restart_count += 1;
-            }
+            // Capture the settled snapshots for caching (only meaningful on the
+            // final, non-retrying pass, which is the last assignment).
+            final_areas = areas;
+            final_deps = deps;
         }
 
         // Remember the order phase 1 actually settled on (which may have been
-        // repaired above) against this structure's fingerprint, so the next
-        // recalc with the same structure reuses the corrected order directly.
+        // repaired above) against this structure's fingerprint, plus the verified
+        // rectangles, so the next recalc with the same structure reuses the order
+        // and can skip the violation scan when nothing moved.
         self.spill_order_cache = Some(SpillOrderCache {
             fingerprint,
             order: self.spill_cells.clone(),
+            verified_areas: final_areas,
+            verified_deps: final_deps,
         });
 
         // Phase 2: evaluate everything else; spill cells are already Evaluated and skipped.
