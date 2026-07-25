@@ -478,7 +478,7 @@ impl<'a> Model<'a> {
     /// references to the worksheet's used dimension (matching Excel, which does
     /// not scan the entire 1M-row grid).
     fn resolve_ifs_bounds(
-        &self,
+        &mut self,
         sum_range: &Range,
         cell: CellReferenceIndex,
     ) -> Result<(i32, i32, i32, i32), CalcResult> {
@@ -487,31 +487,51 @@ impl<'a> Model<'a> {
         let mut right_row = sum_range.right.row;
         let mut right_column = sum_range.right.column;
 
-        if left_row == 1 && right_row == LAST_ROW {
-            right_row = match self.workbook.worksheet(sum_range.left.sheet) {
-                Ok(s) => s.dimension().max_row,
-                Err(_) => {
-                    return Err(CalcResult::new_error(
-                        Error::ERROR,
-                        cell,
-                        format!("Invalid worksheet index: '{}'", sum_range.left.sheet),
-                    ));
-                }
-            };
-        }
-        if left_column == 1 && right_column == LAST_COLUMN {
-            right_column = match self.workbook.worksheet(sum_range.left.sheet) {
-                Ok(s) => s.dimension().max_column,
-                Err(_) => {
-                    return Err(CalcResult::new_error(
-                        Error::ERROR,
-                        cell,
-                        format!("Invalid worksheet index: '{}'", sum_range.left.sheet),
-                    ));
-                }
-            };
+        // Only touch the (relatively expensive) dimension when an open
+        // whole-row/whole-column reference actually needs clamping.
+        if (left_row == 1 && right_row == LAST_ROW)
+            || (left_column == 1 && right_column == LAST_COLUMN)
+        {
+            let (max_row, max_column) = self.ifs_sheet_dimension(sum_range.left.sheet, cell)?;
+            if left_row == 1 && right_row == LAST_ROW {
+                right_row = max_row;
+            }
+            if left_column == 1 && right_column == LAST_COLUMN {
+                right_column = max_column;
+            }
         }
         Ok((left_row, left_column, right_row, right_column))
+    }
+
+    /// Returns `(max_row, max_column)` for a sheet, memoized for the duration of
+    /// an evaluation pass. `Worksheet::dimension()` recomputes by scanning every
+    /// populated cell; the *IFS bound resolver would otherwise call it once per
+    /// SUMIFS/COUNTIFS/… over an open reference. The cache is cleared alongside
+    /// `ifs_cache` whenever evaluation state resets, so a stale dimension can
+    /// never outlive the pass that observed it.
+    fn ifs_sheet_dimension(
+        &mut self,
+        sheet: u32,
+        cell: CellReferenceIndex,
+    ) -> Result<(i32, i32), CalcResult> {
+        if let Some(dim) = self.ifs_dimension_cache.get(&sheet) {
+            return Ok(*dim);
+        }
+        let dim = match self.workbook.worksheet(sheet) {
+            Ok(s) => {
+                let d = s.dimension();
+                (d.max_row, d.max_column)
+            }
+            Err(_) => {
+                return Err(CalcResult::new_error(
+                    Error::ERROR,
+                    cell,
+                    format!("Invalid worksheet index: '{sheet}'"),
+                ));
+            }
+        };
+        self.ifs_dimension_cache.insert(sheet, dim);
+        Ok(dim)
     }
 
     /// Builds the grouping index for one (sum range, criteria ranges) shape:
