@@ -145,60 +145,90 @@ fn compute_irr_newton_raphson(values: &[f64], guess: f64) -> Result<f64, (Error,
 // Formula is:
 //  $$\sum_{i=1}^n\frac{v_i}{(1+r)^{\frac{(d_j-d_1)}{365}}}$$
 // where $v_i$ is the ith-1 value and $d_i$ is the ith-1 date
+
+/// Precomputed XNPV terms for a fixed (values, dates) series: the leading value
+/// `v0` and, for each subsequent cash flow, its value paired with the constant
+/// time exponent `t_i = (d_i - d_0) / 365`.
+///
+/// XIRR evaluates XNPV (and its derivative) at many rates over the *same*
+/// series — up to ~10^5 times per grid-scan fallback. The exponents `t_i` do
+/// not depend on the rate, so hoisting them out of the per-rate loop turns a
+/// repeated `(d_i - d_0) / 365` (and the surrounding indexing) into a single
+/// precomputation. Arithmetic per evaluation is otherwise unchanged, so results
+/// are bit-for-bit identical to the previous inline form.
+struct XnpvCurve {
+    v0: f64,
+    /// (value, time_exponent) for i = 1..n
+    terms: Vec<(f64, f64)>,
+}
+
+impl XnpvCurve {
+    fn new(values: &[f64], dates: &[f64]) -> Self {
+        let d0 = dates[0];
+        let terms = values
+            .iter()
+            .zip(dates.iter())
+            .skip(1)
+            .map(|(&vi, &di)| (vi, (di - d0) / 365.0))
+            .collect();
+        XnpvCurve {
+            v0: values[0],
+            terms,
+        }
+    }
+
+    /// XNPV at `rate`. Matches the previous `compute_xnpv` term-by-term.
+    fn value(&self, rate: f64) -> Result<f64, (Error, String)> {
+        let base = 1.0 + rate;
+        let mut xnpv = self.v0;
+        for &(vi, ti) in &self.terms {
+            xnpv += vi / base.powf(ti);
+        }
+        if xnpv.is_infinite() || xnpv.is_nan() {
+            return Err((Error::NUM, "NaN".to_string()));
+        }
+        Ok(xnpv)
+    }
+
+    /// d(XNPV)/d(rate) at `rate`. Matches the previous `compute_xnpv_prime`.
+    fn prime(&self, rate: f64) -> Result<f64, (Error, String)> {
+        let base = 1.0 + rate;
+        let mut xnpv = 0.0;
+        for &(vi, ti) in &self.terms {
+            let power = base.powf(ti + 1.0);
+            xnpv -= vi * ti / power;
+        }
+        if xnpv.is_infinite() || xnpv.is_nan() {
+            return Err((Error::NUM, "NaN".to_string()));
+        }
+        Ok(xnpv)
+    }
+}
+
 pub(crate) fn compute_xnpv(
     rate: f64,
     values: &[f64],
     dates: &[f64],
 ) -> Result<f64, (Error, String)> {
-    let mut xnpv = values[0];
-    let d0 = dates[0];
-    let n = values.len();
-    for i in 1..n {
-        let vi = values[i];
-        let di = dates[i];
-        xnpv += vi / ((1.0 + rate).powf((di - d0) / 365.0))
-    }
-    if xnpv.is_infinite() || xnpv.is_nan() {
-        return Err((Error::NUM, "NaN".to_string()));
-    }
-    Ok(xnpv)
+    XnpvCurve::new(values, dates).value(rate)
 }
 
-fn compute_xnpv_prime(rate: f64, values: &[f64], dates: &[f64]) -> Result<f64, (Error, String)> {
-    let mut xnpv = 0.0;
-    let d0 = dates[0];
-    let n = values.len();
-    for i in 1..n {
-        let vi = values[i];
-        let di = dates[i];
-        let ratio = (di - d0) / 365.0;
-        let power = (1.0 + rate).powf(ratio + 1.0);
-        xnpv -= vi * ratio / power;
-    }
-    if xnpv.is_infinite() || xnpv.is_nan() {
-        return Err((Error::NUM, "NaN".to_string()));
-    }
-    Ok(xnpv)
-}
-
-fn compute_xirr_newton_raphson(
-    values: &[f64],
-    dates: &[f64],
-    guess: f64,
-) -> Result<f64, (Error, String)> {
-    let mut xirr = guess;
-    let max_iterations = 100;
-    let eps = 1e-7;
-    for _ in 1..=max_iterations {
-        let f = compute_xnpv(xirr, values, dates)?;
-        let f_prime = compute_xnpv_prime(xirr, values, dates)?;
-        let new_xirr = xirr - f / f_prime;
-        if (new_xirr - xirr).abs() < eps {
-            return Ok(new_xirr);
+impl XnpvCurve {
+    fn newton_raphson(&self, guess: f64) -> Result<f64, (Error, String)> {
+        let mut xirr = guess;
+        let max_iterations = 100;
+        let eps = 1e-7;
+        for _ in 1..=max_iterations {
+            let f = self.value(xirr)?;
+            let f_prime = self.prime(xirr)?;
+            let new_xirr = xirr - f / f_prime;
+            if (new_xirr - xirr).abs() < eps {
+                return Ok(new_xirr);
+            }
+            xirr = new_xirr;
         }
-        xirr = new_xirr;
+        Err((Error::NUM, "Failed to converge".to_string()))
     }
-    Err((Error::NUM, "Failed to converge".to_string()))
 }
 
 // NOTES:
@@ -218,7 +248,11 @@ pub(crate) fn compute_xirr(
     if values.iter().all(|&x| x >= 0.0) || values.iter().all(|&x| x <= 0.0) {
         return Err((Error::NUM, "Failed to converge".to_string()));
     }
-    if let Ok(f) = compute_xirr_newton_raphson(values, dates, guess) {
+    // Build the XNPV curve once: XIRR evaluates it at up to ~10^5 rates below,
+    // and the per-cash-flow time exponents are constant across all of them.
+    let curve = XnpvCurve::new(values, dates);
+
+    if let Ok(f) = curve.newton_raphson(guess) {
         return Ok(f);
     };
 
@@ -245,10 +279,10 @@ pub(crate) fn compute_xirr(
     };
 
     let mut prev_x = x_lo;
-    let mut prev_f = compute_xnpv(prev_x, values, dates).ok();
+    let mut prev_f = curve.value(prev_x).ok();
     for k in 1..=steps {
         let x = x_lo + dx * k as f64;
-        let f = compute_xnpv(x, values, dates).ok();
+        let f = curve.value(x).ok();
         if let (Some(pf), Some(cf)) = (prev_f, f) {
             if pf == 0.0 {
                 consider(prev_x, &mut best);
@@ -257,7 +291,7 @@ pub(crate) fn compute_xirr(
                 let (mut lo, mut hi, mut f_lo) = (prev_x, x, pf);
                 for _ in 0..100 {
                     let mid = 0.5 * (lo + hi);
-                    let f_mid = compute_xnpv(mid, values, dates)?;
+                    let f_mid = curve.value(mid)?;
                     if f_mid.abs() < eps || (hi - lo).abs() < eps {
                         break;
                     }
