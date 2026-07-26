@@ -724,7 +724,13 @@ fn get_sheet_view(ws: Node) -> SheetView {
             range: [row1, column1, row2, column2],
         }
     } else {
-        SheetView::default()
+        SheetView {
+            frozen_rows,
+            frozen_columns,
+            is_selected,
+            show_grid_lines,
+            ..Default::default()
+        }
     }
 }
 
