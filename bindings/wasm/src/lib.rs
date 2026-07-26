@@ -561,6 +561,26 @@ impl Model {
             .unwrap_or_default())
     }
 
+    /// Returns the bounds of all non-empty cells in a worksheet as
+    /// `[minRow, maxRow, minColumn, maxColumn]`. An empty sheet returns
+    /// `[1, 1, 1, 1]`.
+    #[wasm_bindgen(js_name = "getSheetDimensions")]
+    pub fn get_sheet_dimensions(&self, sheet: u32) -> Result<Vec<i32>, JsError> {
+        let dimension = self
+            .model
+            .get_model()
+            .workbook
+            .worksheet(sheet)
+            .map_err(to_js_error)?
+            .dimension();
+        Ok(vec![
+            dimension.min_row,
+            dimension.max_row,
+            dimension.min_column,
+            dimension.max_column,
+        ])
+    }
+
     #[wasm_bindgen(js_name = "updateRangeStyle")]
     pub fn update_range_style(
         &mut self,
