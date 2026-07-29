@@ -328,6 +328,25 @@ pub struct Model<'a> {
     /// result. This is why we key on a hash rather than trying to hook every
     /// formula/structural mutation site.
     pub(crate) spill_order_cache: Option<SpillOrderCache>,
+    /// Memoized UNIQUE results, keyed by the resolved source range and the
+    /// `by_col`/`exactly_once` flags. UNIQUE over a whole-column reference
+    /// materializes the entire column and dedups it; models frequently invoke
+    /// the identical `UNIQUE(Sheet!$C:$C)` hundreds of times (e.g. a spilled
+    /// header referenced across many downstream cells), each recomputing the
+    /// same result. Cache the computed array so repeats are an O(1) lookup.
+    /// Only plain range arguments are cached (values are stable within a pass);
+    /// cleared whenever the evaluation state is reset, exactly like `ifs_cache`.
+    pub(crate) unique_cache: HashMap<UniqueCacheKey, Vec<Vec<ArrayNode>>>,
+}
+
+/// Identifies a memoized UNIQUE result: the resolved source range plus the two
+/// mode flags. Calls with the same range and modes share one computed array.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct UniqueCacheKey {
+    /// (sheet, left_row, left_col, right_row, right_col)
+    pub(crate) range: (u32, i32, i32, i32, i32),
+    pub(crate) by_col: bool,
+    pub(crate) exactly_once: bool,
 }
 
 /// Cached spill ordering and the structural fingerprint it is valid for.
@@ -1865,6 +1884,7 @@ impl<'a> Model<'a> {
             ifs_cache: HashMap::new(),
             ifs_dimension_cache: HashMap::new(),
             spill_order_cache: None,
+            unique_cache: HashMap::new(),
         };
 
         model.parse_formulas();
@@ -3433,86 +3453,7 @@ impl<'a> Model<'a> {
     /// so their spilled values are available before other cells read them, then
     /// every remaining cell is evaluated.
     pub fn evaluate(&mut self) {
-        // Debug tracing, opt-in via env vars (build-for-ourselves branch only):
-        //   IRONCALC_TRACE       -> phase timing, per-sheet progress, IFS counters
-        //   IRONCALC_SPILL_STATS -> one pass + spill dependency-composition stats
-        let trace = std::env::var("IRONCALC_TRACE").is_ok();
-        let t_start = std::time::Instant::now();
         crate::profiling::phase("collect_spill_cells", || self.collect_spill_cells());
-        if trace {
-            eprintln!(
-                "[eval] collect_spill_cells: {} spill cells in {:.2}s",
-                self.spill_cells.len(),
-                t_start.elapsed().as_secs_f64()
-            );
-        }
-
-        // Diagnostic: one evaluation pass + dependency-composition stats, then
-        // return. Lets us characterize the spill graph without paying the
-        // O(N^2) reordering cost. Enable with IRONCALC_SPILL_STATS.
-        if std::env::var("IRONCALC_SPILL_STATS").is_ok() {
-            self.cells.clear();
-            self.ifs_cache.clear();
-            self.support.clear();
-            self.clear_variable_stack();
-            self.clear_lambdas();
-            let t0 = std::time::Instant::now();
-            for i in 0..self.spill_cells.len() {
-                self.evaluate_cell(self.spill_cells[i]);
-            }
-            eprintln!(
-                "[spill-stats] evaluated {} spill cells in {:.2}s",
-                self.spill_cells.len(),
-                t0.elapsed().as_secs_f64()
-            );
-            let mut n_cell_deps = 0u64;
-            let mut n_range_deps = 0u64;
-            let mut cells_with_range = 0u64;
-            let mut max_deps = 0usize;
-            let mut total_spill_area = 0u64;
-            let mut max_spill_area = 0usize;
-            for sc in &self.spill_cells {
-                let area_size = self
-                    .get_spill_area_rect(*sc)
-                    .map(|r| ((r.r2 - r.r1 + 1) as u64) * ((r.c2 - r.c1 + 1) as u64))
-                    .unwrap_or(0);
-                total_spill_area += area_size;
-                max_spill_area = max_spill_area.max(area_size as usize);
-                if let Some(deps) = self.support.get(sc) {
-                    max_deps = max_deps.max(deps.len());
-                    let mut has_range = false;
-                    for d in deps {
-                        match d {
-                            CellOrRange::Cell(_) => n_cell_deps += 1,
-                            CellOrRange::Range(_) => {
-                                n_range_deps += 1;
-                                has_range = true;
-                            }
-                        }
-                    }
-                    if has_range {
-                        cells_with_range += 1;
-                    }
-                }
-            }
-            eprintln!(
-                "[spill-stats] cell_deps={n_cell_deps} range_deps={n_range_deps} \
-                 cells_with_range={cells_with_range} max_deps={max_deps} \
-                 total_spill_area={total_spill_area} max_spill_area={max_spill_area}"
-            );
-            // Continue to a normal (unoptimized) finish so the caller still gets
-            // values, but skip the expensive reorder loop for this diagnostic.
-            let all_cells = self.get_all_cells();
-            for cell in all_cells {
-                self.evaluate_cell(CellReferenceIndex {
-                    sheet: cell.index,
-                    row: cell.row,
-                    column: cell.column,
-                });
-            }
-            self.evaluate_conditional_formatting();
-            return;
-        }
 
         // Compute a dependency-respecting order for the spill cells. The sort
         // costs a discovery pass over every dynamic-array cell, but its result
@@ -3557,6 +3498,7 @@ impl<'a> Model<'a> {
             self.cells.clear();
             self.ifs_cache.clear();
             self.ifs_dimension_cache.clear();
+            self.unique_cache.clear();
             self.support.clear();
             self.clear_variable_stack();
             self.clear_lambdas();
@@ -3680,14 +3622,6 @@ impl<'a> Model<'a> {
             final_deps = deps;
         }
 
-        if trace {
-            eprintln!(
-                "[eval] phase 1 (spills) done: {} restarts, {:.2}s elapsed",
-                restart_count,
-                t_start.elapsed().as_secs_f64()
-            );
-        }
-
         // Remember the order phase 1 actually settled on (which may have been
         // repaired above) against this structure's fingerprint, plus the verified
         // rectangles, so the next recalc with the same structure reuses the order
@@ -3708,66 +3642,17 @@ impl<'a> Model<'a> {
         {
             let _phase2 = crate::profiling::PhaseTimer::new("phase2_all_cells");
             let all_cells = self.get_all_cells();
-            let total = all_cells.len();
-            let t_phase2 = std::time::Instant::now();
-            let mut done = 0usize;
-            let mut cur_sheet: i32 = -1;
             for cell in all_cells {
-                if trace {
-                    if cell.index as i32 != cur_sheet {
-                        cur_sheet = cell.index as i32;
-                        eprintln!(
-                            "[eval] phase 2: entering sheet {} at {}/{} cells, {:.2}s",
-                            cell.index,
-                            done,
-                            total,
-                            t_start.elapsed().as_secs_f64()
-                        );
-                    }
-                    if done % 100_000 == 0 && done > 0 {
-                        eprintln!(
-                            "[eval] phase 2: {}/{} cells, {:.2}s (phase2 {:.2}s)",
-                            done,
-                            total,
-                            t_start.elapsed().as_secs_f64(),
-                            t_phase2.elapsed().as_secs_f64()
-                        );
-                    }
-                }
                 self.evaluate_cell(CellReferenceIndex {
                     sheet: cell.index,
                     row: cell.row,
                     column: cell.column,
                 });
-                done += 1;
-            }
-            if trace {
-                eprintln!(
-                    "[eval] phase 2 done: {} cells in {:.2}s (total {:.2}s)",
-                    total,
-                    t_phase2.elapsed().as_secs_f64(),
-                    t_start.elapsed().as_secs_f64()
-                );
-                use crate::functions::statistical::if_ifs::{
-                    IFS_FAST_HITS, IFS_INDEX_BUILDS, IFS_SLOW_SCANS,
-                };
-                eprintln!(
-                    "[ifs] fast_hits={} index_builds={} slow_scans={}",
-                    IFS_FAST_HITS.load(std::sync::atomic::Ordering::Relaxed),
-                    IFS_INDEX_BUILDS.load(std::sync::atomic::Ordering::Relaxed),
-                    IFS_SLOW_SCANS.load(std::sync::atomic::Ordering::Relaxed),
-                );
             }
         }
         crate::profiling::phase("conditional_formatting", || {
             self.evaluate_conditional_formatting()
         });
-        if trace {
-            eprintln!(
-                "[eval] conditional formatting done, total {:.2}s",
-                t_start.elapsed().as_secs_f64()
-            );
-        }
     }
 
     /// Removes the content of every cell in the range but leaves the style.

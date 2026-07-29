@@ -8,7 +8,7 @@ use crate::{
         token::Error,
         types::CellReferenceIndex,
     },
-    model::Model,
+    model::{Model, UniqueCacheKey},
 };
 
 use super::util::compare_values;
@@ -413,14 +413,11 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let data = match self.eval_to_array(&args[0], cell) {
-            Ok(d) => d,
-            Err(e) => return e,
-        };
-
-        if data.is_empty() || data[0].is_empty() {
-            return CalcResult::Array(vec![]);
-        }
+        // Resolve the source argument. When it is a plain range reference we can
+        // memoize the (comparatively expensive) materialize-and-dedup by the
+        // range + mode flags — models often invoke the identical
+        // `UNIQUE(Sheet!$C:$C)` hundreds of times per recalculation.
+        let arg0 = self.evaluate_node_in_context(&args[0], cell);
 
         let by_col: bool = if args.len() >= 2 {
             match self.get_boolean(&args[1], cell) {
@@ -439,6 +436,47 @@ impl<'a> Model<'a> {
         } else {
             false
         };
+
+        // Cache only the plain-range case: a range's cell values are stable for
+        // the duration of an evaluation pass (the cache is cleared each pass),
+        // so the deduped result is identical across repeated calls.
+        let cache_key = if let CalcResult::Range { left, right } = &arg0 {
+            Some(UniqueCacheKey {
+                range: (left.sheet, left.row, left.column, right.row, right.column),
+                by_col,
+                exactly_once,
+            })
+        } else {
+            None
+        };
+        if let Some(key) = &cache_key {
+            if let Some(cached) = self.unique_cache.get(key) {
+                return CalcResult::Array(cached.clone());
+            }
+        }
+
+        // Materialize the source into a 2-D array (mirrors `eval_to_array`,
+        // reusing the already-resolved `arg0`).
+        let data: Vec<Vec<ArrayNode>> = match arg0 {
+            CalcResult::Range { left, right } => self.evaluate_range(left, right),
+            CalcResult::Array(arr) => arr,
+            CalcResult::Number(n) => vec![vec![ArrayNode::Number(n)]],
+            CalcResult::Boolean(b) => vec![vec![ArrayNode::Boolean(b)]],
+            CalcResult::String(s) => vec![vec![ArrayNode::String(s)]],
+            CalcResult::EmptyCell | CalcResult::EmptyArg => vec![vec![ArrayNode::Number(0.0)]],
+            err @ CalcResult::Error { .. } => return err,
+            CalcResult::Lambda(_) => {
+                return CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "LAMBDA cannot be used as an array".to_string(),
+                )
+            }
+        };
+
+        if data.is_empty() || data[0].is_empty() {
+            return CalcResult::Array(vec![]);
+        }
 
         if !by_col {
             let num_rows = data.len();
@@ -469,6 +507,9 @@ impl<'a> Model<'a> {
                 );
             }
 
+            if let Some(key) = cache_key {
+                self.unique_cache.insert(key, result.clone());
+            }
             CalcResult::Array(result)
         } else {
             let num_cols = data[0].len();
@@ -499,11 +540,14 @@ impl<'a> Model<'a> {
                 );
             }
 
-            CalcResult::Array(
-                data.iter()
-                    .map(|row| result_cols.iter().map(|&c| row[c].clone()).collect())
-                    .collect(),
-            )
+            let result: Vec<Vec<ArrayNode>> = data
+                .iter()
+                .map(|row| result_cols.iter().map(|&c| row[c].clone()).collect())
+                .collect();
+            if let Some(key) = cache_key {
+                self.unique_cache.insert(key, result.clone());
+            }
+            CalcResult::Array(result)
         }
     }
 
