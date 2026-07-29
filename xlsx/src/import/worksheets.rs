@@ -310,15 +310,6 @@ fn from_a1_to_rc(
     Ok(to_rc_format(&t))
 }
 
-fn get_formula_index(formula: &str, shared_formulas: &[String]) -> Option<i32> {
-    for (index, f) in shared_formulas.iter().enumerate() {
-        if f == formula {
-            return Some(index as i32);
-        }
-    }
-    None
-}
-
 enum CellArrayKind {
     None,
     DynamicArray(i32, i32),
@@ -760,6 +751,15 @@ pub(super) fn load_sheet<R: Read + std::io::Seek>(
         .first_child()
         .ok_or_else(|| XlsxError::Xml("Corrupt XML structure".to_string()))?;
     let mut shared_formulas = Vec::new();
+    // Accelerator for deduplicating formulas by their RC-normalized text. Maps
+    // formula string -> its (first) index in `shared_formulas`, so the lookup
+    // that previously linear-scanned the whole list per formula is O(1). This
+    // matters for workbooks that store every formula inline (no shared-formula
+    // compression): without it, ~N formulas each scan a list that grows to the
+    // distinct-formula count, i.e. O(N * distinct) — quadratic — dominating load.
+    // Kept in sync with `shared_formulas`; rebuilt after the rare mid-list
+    // insert below (which shifts indices).
+    let mut formula_index_map: HashMap<String, i32> = HashMap::new();
 
     let dimension = load_dimension(ws);
 
@@ -1001,17 +1001,26 @@ pub(super) fn load_sheet<R: Read + std::io::Seek>(
                                         // TODO: Worth assert the content is a placeholder?
                                         formula_index = *index;
                                         shared_formulas.insert(formula_index as usize, formula);
+                                        // This insert shifts every subsequent index, invalidating
+                                        // the accelerator map; rebuild it from the current list.
+                                        // Only the (rare) out-of-order shared anchor reaches here.
+                                        formula_index_map.clear();
+                                        for (i, f) in shared_formulas.iter().enumerate() {
+                                            formula_index_map.entry(f.clone()).or_insert(i as i32);
+                                        }
                                     }
                                     None => {
                                         // We haven't met any of the daughter cells
-                                        match get_formula_index(&formula, &shared_formulas) {
+                                        match formula_index_map.get(&formula).copied() {
                                             // The formula is already present, use that index
                                             Some(index) => {
                                                 formula_index = index;
                                             }
                                             None => {
+                                                formula_index = shared_formulas.len() as i32;
+                                                formula_index_map
+                                                    .insert(formula.clone(), formula_index);
                                                 shared_formulas.push(formula);
-                                                formula_index = shared_formulas.len() as i32 - 1;
                                             }
                                         };
                                         index_map.insert(si, formula_index);
@@ -1086,11 +1095,12 @@ pub(super) fn load_sheet<R: Read + std::io::Seek>(
                             true,
                         )?;
 
-                        match get_formula_index(&formula, &shared_formulas) {
+                        match formula_index_map.get(&formula).copied() {
                             Some(index) => formula_index = index,
                             None => {
+                                formula_index = shared_formulas.len() as i32;
+                                formula_index_map.insert(formula.clone(), formula_index);
                                 shared_formulas.push(formula);
-                                formula_index = shared_formulas.len() as i32 - 1;
                             }
                         }
                     }
@@ -1107,11 +1117,12 @@ pub(super) fn load_sheet<R: Read + std::io::Seek>(
                             false,
                         )?;
 
-                        match get_formula_index(&formula, &shared_formulas) {
+                        match formula_index_map.get(&formula).copied() {
                             Some(index) => formula_index = index,
                             None => {
+                                formula_index = shared_formulas.len() as i32;
+                                formula_index_map.insert(formula.clone(), formula_index);
                                 shared_formulas.push(formula);
-                                formula_index = shared_formulas.len() as i32 - 1;
                             }
                         }
                     }
