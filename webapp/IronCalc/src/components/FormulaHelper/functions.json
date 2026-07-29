@@ -1053,7 +1053,7 @@
     "tags": [],
     "args": [
       ["array1", "number_or_range", "First dataset"],
-      ["...", "number_or_range", "Second dataset"]
+      ["array2", "number_or_range", "Second dataset"]
     ],
     "description": "Returns the Pearson correlation coefficient (r) between two datasets, ranging from −1 to 1. Use it to measure how strongly two variables move together - for instance, whether advertising spend correlates with sales.",
     "examples": [
@@ -1977,7 +1977,16 @@
     "tier": 0,
     "category": 9,
     "tags": [],
-    "args": [],
+    "args": [
+      ["x", "number", "The value at which to evaluate the function"],
+      ["deg_freedom1", "integer", "The numerator degrees of freedom"],
+      ["deg_freedom2", "integer", "The denominator degrees of freedom"],
+      [
+        "cumulative",
+        "logical",
+        "TRUE for the cumulative distribution function; FALSE for the probability density function"
+      ]
+    ],
     "description": "Returns the F-distribution probability (left-tailed CDF or PDF). Use it in ANOVA and regression analysis when evaluating variance ratios.",
     "examples": [
       "=F.DIST(2.5, 5, 10, TRUE) returns the left-tail probability for an F-statistic of 2.5."
@@ -1987,7 +1996,11 @@
     "tier": 0,
     "category": 9,
     "tags": [],
-    "args": [],
+    "args": [
+      ["x", "number", "The value at which to evaluate the function"],
+      ["deg_freedom1", "integer", "The numerator degrees of freedom"],
+      ["deg_freedom2", "integer", "The denominator degrees of freedom"]
+    ],
     "description": "Returns the right-tailed F-distribution probability. Use it to find the p-value for an F-test - values near 0 indicate that the variances are significantly different.",
     "examples": ["=F.DIST.RT(2.5, 5, 10) returns the right-tail p-value."]
   },
@@ -1995,7 +2008,15 @@
     "tier": 0,
     "category": 9,
     "tags": [],
-    "args": [],
+    "args": [
+      [
+        "probability",
+        "number",
+        "Left-tail probability between 0 and 1 associated with the F cumulative distribution"
+      ],
+      ["deg_freedom1", "integer", "The numerator degrees of freedom"],
+      ["deg_freedom2", "integer", "The denominator degrees of freedom"]
+    ],
     "description": "Returns the inverse of the left-tailed F-distribution - the F-value at which the CDF equals a given probability. Use it to find critical values for F-tests or to construct F-distribution confidence intervals.",
     "examples": ["=F.INV(0.95, 5, 10) returns the 95th-percentile F-value."]
   },
@@ -2003,7 +2024,15 @@
     "tier": 0,
     "category": 9,
     "tags": [],
-    "args": [],
+    "args": [
+      [
+        "probability",
+        "number",
+        "Right-tail probability between 0 and 1 associated with the F cumulative distribution"
+      ],
+      ["deg_freedom1", "integer", "The numerator degrees of freedom"],
+      ["deg_freedom2", "integer", "The denominator degrees of freedom"]
+    ],
     "description": "Returns the inverse of the right-tailed F-distribution. Use it to find the critical F-value at a given significance level for an F-test.",
     "examples": [
       "=F.INV.RT(0.05, 5, 10) returns the critical value at the 5% level."
@@ -2013,7 +2042,10 @@
     "tier": 0,
     "category": 9,
     "tags": [],
-    "args": [],
+    "args": [
+      ["array1", "range", "The first array or range of data"],
+      ["array2", "range", "The second array or range of data"]
+    ],
     "description": "Returns the p-value for an F-test comparing the variances of two datasets. Use it to determine whether two groups have significantly different variability before applying certain other statistical tests.",
     "examples": ["=F.TEST(A2:A20, B2:B20) returns the two-tailed p-value."]
   },
@@ -2109,9 +2141,21 @@
     "tier": 0,
     "category": 10,
     "tags": [],
-    "args": [],
-    "description": "Like FIND but counts positions in bytes rather than characters - relevant for double-byte East Asian character sets. Use it when working with mixed single- and double-byte text in CJK locales.",
-    "examples": ["=FINDB(\"A\", A2) returns the byte position of \"A\"."]
+    "args": [
+      [
+        "find_text",
+        "text",
+        "Substring to locate (case-sensitive, no wildcards)"
+      ],
+      ["within_text", "text", "String to search inside"],
+      [
+        "start_num*",
+        "integer",
+        "1-based character position to start the search from; defaults to 1"
+      ]
+    ],
+    "description": "Finds the position of one text string within another, case-sensitively. Equivalent to FIND; provided for compatibility with double-byte (East Asian) locales.",
+    "examples": ["=FINDB(\"A\", A2) returns the position of \"A\"."]
   },
   "finv": {
     "tier": 0,
@@ -2129,7 +2173,13 @@
     "tier": 0,
     "category": 9,
     "tags": [],
-    "args": [],
+    "args": [
+      [
+        "x",
+        "number",
+        "The value to transform; must be greater than -1 and less than 1"
+      ]
+    ],
     "description": "Returns the Fisher transformation of a correlation coefficient r, converting it to a value with approximately normal distribution. Use it to construct confidence intervals for r or to test whether two correlations are significantly different.",
     "examples": ["=FISHER(0.8) returns approximately 1.099."]
   },
@@ -2137,7 +2187,13 @@
     "tier": 0,
     "category": 9,
     "tags": [],
-    "args": [],
+    "args": [
+      [
+        "y",
+        "number",
+        "The value for which to perform the inverse of the transformation"
+      ]
+    ],
     "description": "Returns the inverse of the Fisher transformation - converts a Fisher z-value back to a correlation coefficient. Use it after computing confidence intervals in z-space to report results as r-values.",
     "examples": ["=FISHERINV(1.099) returns approximately 0.8."]
   },
@@ -2379,7 +2435,13 @@
     "tier": 0,
     "category": 9,
     "tags": [],
-    "args": [],
+    "args": [
+      [
+        "z",
+        "number",
+        "The number of standard deviations from the mean at which to evaluate the probability"
+      ]
+    ],
     "description": "Returns the probability that a standard normal variable falls between 0 and z - equal to Φ(z) − 0.5. Use it when you need the one-sided probability from the mean to a specific z-score.",
     "examples": ["=GAUSS(1) returns approximately 0.3413."]
   },
@@ -2411,7 +2473,14 @@
     "tier": 0,
     "category": 3,
     "tags": [],
-    "args": [],
+    "args": [
+      ["number", "number", "The value to compare against the step threshold"],
+      [
+        "step*",
+        "number",
+        "The cutoff to compare against; defaults to zero when omitted"
+      ]
+    ],
     "description": "Returns 1 if a number is greater than or equal to a step value, and 0 otherwise. Use it to implement threshold comparisons in engineering models without writing an IF formula.",
     "examples": ["=GESTEP(5, 3) returns 1; =GESTEP(2, 3) returns 0."]
   },
@@ -2545,7 +2614,21 @@
     "tier": 0,
     "category": 9,
     "tags": [],
-    "args": [],
+    "args": [
+      ["sample_s", "integer", "Count of successful draws in the sample"],
+      ["number_sample", "integer", "How many items were drawn"],
+      [
+        "population_s",
+        "integer",
+        "Total successes available in the whole population"
+      ],
+      ["number_pop", "integer", "Total size of the population"],
+      [
+        "cumulative",
+        "logical",
+        "TRUE for the cumulative distribution function; FALSE for the probability mass function"
+      ]
+    ],
     "description": "Returns the hypergeometric distribution probability - the probability of exactly k successes when drawing n items without replacement from a population of N containing K successes. Use it for quality sampling when items are not returned after each draw.",
     "examples": [
       "=HYPGEOM.DIST(3, 10, 20, 100, FALSE) returns the exact probability."
@@ -2954,7 +3037,7 @@
     "args": [
       ["known_ys", "number_or_range", "Dependent (y) data points"],
       [
-        "...",
+        "known_xs",
         "number_or_range",
         "Independent (x) data points, same count as known_ys"
       ]
@@ -3128,7 +3211,14 @@
     "tier": 0,
     "category": 8,
     "tags": [],
-    "args": [],
+    "args": [
+      ["number", "number", "The value you want to round up"],
+      [
+        "significance*",
+        "number",
+        "The multiple to round up to; defaults to 1 when omitted"
+      ]
+    ],
     "description": "Rounds a number up toward positive infinity to the nearest multiple of significance. Equivalent to CEILING.PRECISE - provided for ISO standard compatibility.",
     "examples": ["=ISO.CEILING(4.3, 0.5) returns 4.5."]
   },
@@ -3207,7 +3297,10 @@
     "tier": 0,
     "category": 9,
     "tags": [],
-    "args": [],
+    "args": [
+      ["number1", "number_or_range", "First value or range"],
+      ["...", "number_or_range", "Additional values or ranges"]
+    ],
     "description": "Returns the kurtosis of a dataset - a measure of how heavy the tails are compared to a normal distribution. Positive kurtosis means more extreme outliers than normal; negative means fewer. Use it to understand whether your data has unusual outlier behavior.",
     "examples": ["=KURT(A2:A100) returns the excess kurtosis."]
   },
@@ -3270,9 +3363,16 @@
     "tier": 0,
     "category": 10,
     "tags": [],
-    "args": [],
-    "description": "Like LEFT but counts characters in bytes. Use it in East Asian locales where double-byte characters each take two bytes.",
-    "examples": ["=LEFTB(A2, 4) returns the leftmost 4 bytes."]
+    "args": [
+      ["text", "text", "Source string"],
+      [
+        "num_chars*",
+        "integer",
+        "How many characters to take from the start; defaults to 1 when omitted"
+      ]
+    ],
+    "description": "Returns the first characters of a text string. Equivalent to LEFT; provided for compatibility with double-byte (East Asian) locales.",
+    "examples": ["=LEFTB(A2, 4) returns the leftmost 4 characters."]
   },
   "len": {
     "tier": 0,
@@ -3286,9 +3386,9 @@
     "tier": 0,
     "category": 10,
     "tags": [],
-    "args": [],
-    "description": "Returns the number of bytes in a text string, counting double-byte characters as two. Use it in East Asian locales to measure byte length rather than character count.",
-    "examples": ["=LENB(A2) returns the byte length."]
+    "args": [["text", "text", "String whose character count you want"]],
+    "description": "Returns the number of characters in a text string. Equivalent to LEN; provided for compatibility with double-byte (East Asian) locales.",
+    "examples": ["=LENB(A2) returns the character count."]
   },
   "let": {
     "tier": 0,
@@ -3422,7 +3522,24 @@
     "tier": 0,
     "category": 9,
     "tags": [],
-    "args": [],
+    "args": [
+      [
+        "x",
+        "number",
+        "Point at which to evaluate the distribution; must be positive"
+      ],
+      ["mean", "number", "Mean of the variable's natural logarithm"],
+      [
+        "standard_dev",
+        "number",
+        "Standard deviation of the variable's natural logarithm"
+      ],
+      [
+        "cumulative",
+        "logical",
+        "TRUE for the cumulative distribution function; FALSE for the probability density function"
+      ]
+    ],
     "description": "Returns the log-normal distribution probability (CDF or PDF). Use it to model data that is the product of many positive factors - stock prices, income distributions, particle sizes.",
     "examples": [
       "=LOGNORM.DIST(4, 1, 0.5, TRUE) returns the cumulative probability."
@@ -3432,7 +3549,19 @@
     "tier": 0,
     "category": 9,
     "tags": [],
-    "args": [],
+    "args": [
+      [
+        "probability",
+        "number",
+        "Cumulative probability between 0 and 1 for the log-normal distribution"
+      ],
+      ["mean", "number", "Mean of the variable's natural logarithm"],
+      [
+        "standard_dev",
+        "number",
+        "Standard deviation of the variable's natural logarithm"
+      ]
+    ],
     "description": "Returns the inverse of the log-normal cumulative distribution - the value at a given percentile. Use it to find percentile values for a log-normally distributed variable.",
     "examples": ["=LOGNORM.INV(0.9, 1, 0.5) returns the 90th percentile."]
   },
@@ -3631,9 +3760,17 @@
     "tier": 0,
     "category": 10,
     "tags": [],
-    "args": [],
-    "description": "Like MID but counts positions and lengths in bytes rather than characters. Used for double-byte character processing in East Asian locales.",
-    "examples": ["=MIDB(A2, 3, 4) returns 4 bytes starting at byte position 3."]
+    "args": [
+      ["text", "text", "Source string"],
+      [
+        "start_num",
+        "integer",
+        "1-based character position where the extraction begins"
+      ],
+      ["num_chars", "integer", "How many characters to pull from that position"]
+    ],
+    "description": "Returns a run of characters from the middle of a text string. Equivalent to MID; provided for compatibility with double-byte (East Asian) locales.",
+    "examples": ["=MIDB(A2, 3, 4) returns 4 characters starting at position 3."]
   },
   "min": {
     "tier": 0,
@@ -3868,7 +4005,20 @@
     "tier": 0,
     "category": 9,
     "tags": [],
-    "args": [],
+    "args": [
+      [
+        "number_f",
+        "integer",
+        "How many failures occur before the successes are reached"
+      ],
+      ["number_s", "integer", "The target number of successes to stop at"],
+      ["probability_s", "number", "Chance of success on each individual trial"],
+      [
+        "cumulative",
+        "logical",
+        "TRUE for the cumulative distribution function; FALSE for the probability mass function"
+      ]
+    ],
     "description": "Returns the negative binomial distribution probability - the probability of exactly k failures before achieving the r-th success. Use it in reliability testing and sequential sampling scenarios.",
     "examples": [
       "=NEGBINOM.DIST(5, 3, 0.5, FALSE) returns the probability of 5 failures before the 3rd success."
@@ -3906,11 +4056,24 @@
       "=NETWORKDAYS(A2, B2, Holidays) returns the count of business days, skipping dates listed in the Holidays range."
     ]
   },
-  "networkdaysintl": {
+  "networkdays.intl": {
     "tier": 0,
     "category": 2,
     "tags": [],
-    "args": [],
+    "args": [
+      ["start_date", "date", "First day of the period"],
+      ["end_date", "date", "Last day of the period"],
+      [
+        "weekend*",
+        "any",
+        "Weekend number code or 7-character day mask; defaults to Saturday and Sunday"
+      ],
+      [
+        "holidays*",
+        "range",
+        "Optional list of dates to exclude as non-working days"
+      ]
+    ],
     "description": "Like NETWORKDAYS, but lets you define which days of the week are the weekend using a mask or preset code. Use it for international teams where the weekend might be Friday–Saturday or another combination.",
     "examples": [
       "=NETWORKDAYS.INTL(A2, B2, 7, Holidays) treats Friday and Saturday as the weekend."
@@ -4219,7 +4382,7 @@
     "tags": [],
     "args": [
       ["array1", "number_or_range", "First dataset"],
-      ["...", "number_or_range", "Second dataset, same size as array1"]
+      ["array2", "number_or_range", "Second dataset, same size as array1"]
     ],
     "description": "Returns the Pearson product-moment correlation coefficient between two datasets. Functionally identical to CORREL - use either one to measure the linear relationship between two variables.",
     "examples": [
@@ -4421,7 +4584,15 @@
     "tier": 0,
     "category": 9,
     "tags": [],
-    "args": [],
+    "args": [
+      ["x", "integer", "Number of events to evaluate the probability for"],
+      ["mean", "number", "Expected average number of events"],
+      [
+        "cumulative",
+        "logical",
+        "TRUE for the cumulative distribution function; FALSE for the probability mass function"
+      ]
+    ],
     "description": "Returns the Poisson distribution probability for a given number of events and average rate. Use it to model the probability of a count of rare, independent events - customer arrivals, server requests, or defects per unit.",
     "examples": [
       "=POISSON.DIST(3, 5, FALSE) returns P(X=3) when the average is 5 events."
@@ -4876,10 +5047,23 @@
     "tier": 0,
     "category": 10,
     "tags": [],
-    "args": [],
-    "description": "Like REPLACE but counts positions and lengths in bytes. Used for double-byte character processing in East Asian locales.",
+    "args": [
+      ["old_text", "text", "Original string"],
+      [
+        "start_num",
+        "integer",
+        "1-based position of the first character to replace"
+      ],
+      ["num_chars", "integer", "Number of characters to remove from old_text"],
+      [
+        "new_text",
+        "text",
+        "String to insert in place of the removed characters"
+      ]
+    ],
+    "description": "Replaces part of a text string with another string. Equivalent to REPLACE; provided for compatibility with double-byte (East Asian) locales.",
     "examples": [
-      "=REPLACEB(A2, 3, 2, \"AB\") replaces 2 bytes starting at byte 3."
+      "=REPLACEB(A2, 3, 2, \"AB\") replaces 2 characters starting at position 3."
     ]
   },
   "rept": {
@@ -4914,9 +5098,16 @@
     "tier": 0,
     "category": 10,
     "tags": [],
-    "args": [],
-    "description": "Like RIGHT but counts characters in bytes. Used in East Asian locale text processing.",
-    "examples": ["=RIGHTB(A2, 4) returns the rightmost 4 bytes."]
+    "args": [
+      ["text", "text", "Source string"],
+      [
+        "num_chars*",
+        "integer",
+        "How many characters to take from the end; defaults to 1 when omitted"
+      ]
+    ],
+    "description": "Returns the last characters of a text string. Equivalent to RIGHT; provided for compatibility with double-byte (East Asian) locales.",
+    "examples": ["=RIGHTB(A2, 4) returns the rightmost 4 characters."]
   },
   "roman": {
     "tier": 0,
@@ -5018,7 +5209,14 @@
     "tier": 0,
     "category": 9,
     "tags": [],
-    "args": [],
+    "args": [
+      ["known_ys", "number_or_range", "Dependent (y) data points"],
+      [
+        "known_xs",
+        "number_or_range",
+        "Independent (x) data points, same count as known_ys"
+      ]
+    ],
     "description": "Returns the square of the Pearson correlation coefficient (R²) - the proportion of variance in y explained by x. Use it to evaluate how well a linear regression fits your data; R²=1 means a perfect fit.",
     "examples": ["=RSQ(B2:B20, A2:A20) returns R² for the linear relationship."]
   },
@@ -5066,10 +5264,22 @@
     "tier": 0,
     "category": 10,
     "tags": [],
-    "args": [],
-    "description": "Like SEARCH but counts positions in bytes for East Asian locales.",
+    "args": [
+      [
+        "find_text",
+        "text",
+        "Substring to locate; supports the wildcards ? and *"
+      ],
+      ["within_text", "text", "String to search inside"],
+      [
+        "start_num*",
+        "integer",
+        "1-based character position to start from; defaults to 1"
+      ]
+    ],
+    "description": "Finds the position of one text string within another, case-insensitively, with support for the wildcards ? and *. Equivalent to SEARCH; provided for compatibility with double-byte (East Asian) locales.",
     "examples": [
-      "=SEARCHB(\"A\", A2) returns the byte position of the first case-insensitive match of \"A\"."
+      "=SEARCHB(\"A\", A2) returns the position of the first case-insensitive match of \"A\"."
     ]
   },
   "sec": {
@@ -5119,7 +5329,16 @@
     "tier": 0,
     "category": 8,
     "tags": [],
-    "args": [],
+    "args": [
+      ["x", "number", "Value fed into the power series"],
+      ["n", "number", "Starting exponent applied to x"],
+      ["m", "number", "Amount the exponent grows by for each successive term"],
+      [
+        "coefficients",
+        "range",
+        "Multipliers for each term; the count determines how many terms the series has"
+      ]
+    ],
     "description": "Returns the sum of a power series: Σ aᵢ × x^(n+m×i). Use it in engineering and mathematics to evaluate polynomial approximations of functions.",
     "examples": [
       "=SERIESSUM(x, 0, 1, coefficients) evaluates the polynomial at x using the given coefficient array."
@@ -5230,7 +5449,7 @@
     "args": [
       ["known_ys", "number_or_range", "Dependent (y) data points"],
       [
-        "...",
+        "known_xs",
         "number_or_range",
         "Independent (x) data points, same count as known_ys"
       ]
@@ -5423,7 +5642,14 @@
     "tier": 0,
     "category": 9,
     "tags": [],
-    "args": [],
+    "args": [
+      ["known_ys", "number_or_range", "Dependent (y) data points"],
+      [
+        "known_xs",
+        "number_or_range",
+        "Independent (x) data points, same count as known_ys"
+      ]
+    ],
     "description": "Returns the standard error of the predicted y values in a linear regression - a measure of how accurate the regression line's predictions are on average. Use it to gauge the precision of your linear model.",
     "examples": [
       "=STEYX(B2:B20, A2:A20) returns the standard error of the estimate."
@@ -5540,7 +5766,7 @@
     "tags": [],
     "args": [
       ["array_x", "number_or_range", "X values"],
-      ["...", "number_or_range", "Y values, same count as array_x"]
+      ["array_y", "number_or_range", "Y values, same count as array_x"]
     ],
     "description": "Returns the sum of differences of squares of corresponding values in two arrays: Σ(x²−y²). Used in specialized mathematical and physics calculations.",
     "examples": ["=SUMX2MY2(A2:A5, B2:B5) computes Σ(A²−B²)."]
@@ -5551,7 +5777,7 @@
     "tags": [],
     "args": [
       ["array_x", "number_or_range", "X values"],
-      ["...", "number_or_range", "Y values, same count as array_x"]
+      ["array_y", "number_or_range", "Y values, same count as array_x"]
     ],
     "description": "Returns the sum of sums of squares of corresponding values in two arrays: Σ(x²+y²). Useful for computing the sum of squared magnitudes of paired values.",
     "examples": ["=SUMX2PY2(A2:A5, B2:B5) computes Σ(A²+B²)."]
@@ -5562,7 +5788,7 @@
     "tags": [],
     "args": [
       ["array_x", "number_or_range", "X values"],
-      ["...", "number_or_range", "Y values, same count as array_x"]
+      ["array_y", "number_or_range", "Y values, same count as array_x"]
     ],
     "description": "Returns the sum of squared differences of corresponding values in two arrays: Σ(x−y)². Use it to compute the total squared error between two sets of values - for example, between predictions and actuals.",
     "examples": ["=SUMXMY2(predicted, actual) returns Σ(pred−actual)²."]
@@ -5621,7 +5847,15 @@
     "tier": 0,
     "category": 9,
     "tags": [],
-    "args": [],
+    "args": [
+      ["x", "number", "Point at which to evaluate the distribution"],
+      ["deg_freedom", "integer", "Number of degrees of freedom; at least 1"],
+      [
+        "cumulative",
+        "logical",
+        "TRUE for the cumulative distribution function; FALSE for the probability density function"
+      ]
+    ],
     "description": "Returns the Student's t-distribution probability (left-tailed CDF or PDF). Use it in hypothesis testing for small samples when the population standard deviation is unknown.",
     "examples": [
       "=T.DIST(2.0, 10, TRUE) returns the left-tail probability with 10 degrees of freedom."
@@ -5631,7 +5865,14 @@
     "tier": 0,
     "category": 9,
     "tags": [],
-    "args": [],
+    "args": [
+      [
+        "x",
+        "number",
+        "Point at which to evaluate the distribution; must be non-negative"
+      ],
+      ["deg_freedom", "integer", "Number of degrees of freedom; at least 1"]
+    ],
     "description": "Returns the two-tailed t-distribution probability for a given t-statistic. Use it for two-tailed t-tests - when you're testing whether a difference is non-zero in either direction.",
     "examples": ["=T.DIST.2T(2.0, 10) returns the two-tailed p-value."]
   },
@@ -5639,7 +5880,10 @@
     "tier": 0,
     "category": 9,
     "tags": [],
-    "args": [],
+    "args": [
+      ["x", "number", "Point at which to evaluate the distribution"],
+      ["deg_freedom", "integer", "Number of degrees of freedom; at least 1"]
+    ],
     "description": "Returns the right-tailed t-distribution probability. Use it for one-tailed t-tests where you're testing whether a value is greater than a null hypothesis value.",
     "examples": ["=T.DIST.RT(2.0, 10) returns the right-tail p-value."]
   },
@@ -5647,7 +5891,14 @@
     "tier": 0,
     "category": 9,
     "tags": [],
-    "args": [],
+    "args": [
+      [
+        "probability",
+        "number",
+        "Left-tail probability between 0 and 1 for the t-distribution"
+      ],
+      ["deg_freedom", "integer", "Number of degrees of freedom; at least 1"]
+    ],
     "description": "Returns the inverse of the left-tailed t-distribution - the t-value at a given probability. Use it to find critical values for one-tailed tests or to construct confidence intervals.",
     "examples": [
       "=T.INV(0.95, 10) returns the one-tailed 95th-percentile t-value."
@@ -5657,7 +5908,14 @@
     "tier": 0,
     "category": 9,
     "tags": [],
-    "args": [],
+    "args": [
+      [
+        "probability",
+        "number",
+        "Two-tailed probability between 0 and 1 for the t-distribution"
+      ],
+      ["deg_freedom", "integer", "Number of degrees of freedom; at least 1"]
+    ],
     "description": "Returns the inverse of the two-tailed t-distribution. Use it to find the critical t-value for a two-tailed hypothesis test at a given significance level.",
     "examples": [
       "=T.INV.2T(0.05, 10) returns the critical value for a 5% two-tailed test with 10 degrees of freedom."
@@ -5667,7 +5925,20 @@
     "tier": 0,
     "category": 9,
     "tags": [],
-    "args": [],
+    "args": [
+      ["array1", "range", "The first data set"],
+      ["array2", "range", "The second data set"],
+      [
+        "tails",
+        "integer",
+        "Number of distribution tails: 1 for one-tailed, 2 for two-tailed"
+      ],
+      [
+        "type",
+        "integer",
+        "Test kind: 1 paired, 2 two-sample equal variance, 3 two-sample unequal variance"
+      ]
+    ],
     "description": "Returns the p-value for a Student's t-test comparing two datasets. Use it to determine whether the difference in means between two groups is statistically significant.",
     "examples": [
       "=T.TEST(A2:A20, B2:B20, 2, 2) performs a two-tailed, two-sample t-test."
@@ -6426,11 +6697,24 @@
       "=WORKDAY(A2, 10, Holidays) returns the date 10 business days after A2."
     ]
   },
-  "workdayintl": {
+  "workday.intl": {
     "tier": 0,
     "category": 2,
     "tags": [],
-    "args": [],
+    "args": [
+      ["start_date", "date", "Starting date"],
+      ["days", "integer", "Working days to advance; negative moves backward"],
+      [
+        "weekend*",
+        "any",
+        "Weekend number code or 7-character day mask; defaults to Saturday and Sunday"
+      ],
+      [
+        "holidays*",
+        "range",
+        "Optional list of additional non-working dates to skip"
+      ]
+    ],
     "description": "Like WORKDAY, but lets you define a custom weekend using a mask or preset code. Use it when your organization operates on a non-standard weekly schedule - for instance, a Friday–Saturday weekend.",
     "examples": [
       "=WORKDAY.INTL(A2, 10, 7, Holidays) treats Friday and Saturday as the weekend."
@@ -6632,7 +6916,15 @@
     "tier": 0,
     "category": 9,
     "tags": [],
-    "args": [],
+    "args": [
+      ["array", "range", "The data set to test the value against"],
+      ["x", "number", "Hypothesized population mean to test"],
+      [
+        "sigma*",
+        "number",
+        "Known population standard deviation; if omitted, the sample standard deviation is used"
+      ]
+    ],
     "description": "Returns the one-tailed p-value of a z-test - the probability that the sample mean is at least as extreme as observed, given a hypothesized population mean. Use it to test whether a sample mean is consistent with a known or assumed population mean.",
     "examples": [
       "=Z.TEST(A2:A30, 50, 10) tests the sample against a hypothesized mean of 50 with standard deviation 10."
