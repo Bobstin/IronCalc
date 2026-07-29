@@ -408,3 +408,39 @@ fn sort_after_filter() {
     assert_eq!(model._get_text("D1"), "Alice");
     assert_eq!(model._get_text("D2"), "Charlie");
 }
+
+// Many identical UNIQUE calls over the same range are served from the
+// per-evaluation cache; the cached result must match a fresh computation, and
+// must reflect a changed source value on the next recalculation (the cache is
+// cleared each pass). This mirrors the workbook pattern of one UNIQUE(range)
+// spilled and referenced hundreds of times.
+#[test]
+fn unique_repeated_same_range_is_cached_and_correct() {
+    let mut model = new_empty_model();
+    model._set("A1", "apple");
+    model._set("A2", "banana");
+    model._set("A3", "apple");
+    model._set("A4", "cherry");
+    // Three independent UNIQUE anchors over the identical range (2nd and 3rd
+    // hit the cache populated by the 1st).
+    model._set("C1", "=UNIQUE(A1:A4)");
+    model._set("E1", "=UNIQUE(A1:A4)");
+    model._set("G1", "=UNIQUE(A1:A4)");
+    model.evaluate();
+    for col in ["C", "E", "G"] {
+        assert_eq!(model._get_text(&format!("{col}1")), "apple");
+        assert_eq!(model._get_text(&format!("{col}2")), "banana");
+        assert_eq!(model._get_text(&format!("{col}3")), "cherry");
+    }
+
+    // Change a source value; a new pass clears the cache and recomputes.
+    model.set_user_input(0, 2, 1, "banana".to_string()).unwrap(); // A2 = banana (A1=apple,A3=apple)
+    model.set_user_input(0, 1, 1, "date".to_string()).unwrap(); // A1 = date
+    model.evaluate();
+    // Now A = [date, banana, apple, cherry] -> all already unique in order.
+    assert_eq!(model._get_text("C1"), "date");
+    assert_eq!(model._get_text("C2"), "banana");
+    assert_eq!(model._get_text("C3"), "apple");
+    assert_eq!(model._get_text("C4"), "cherry");
+    assert_eq!(model._get_text("E1"), "date"); // cached copy also updated
+}

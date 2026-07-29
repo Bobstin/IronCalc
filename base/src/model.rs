@@ -328,6 +328,25 @@ pub struct Model<'a> {
     /// result. This is why we key on a hash rather than trying to hook every
     /// formula/structural mutation site.
     pub(crate) spill_order_cache: Option<SpillOrderCache>,
+    /// Memoized UNIQUE results, keyed by the resolved source range and the
+    /// `by_col`/`exactly_once` flags. UNIQUE over a whole-column reference
+    /// materializes the entire column and dedups it; models frequently invoke
+    /// the identical `UNIQUE(Sheet!$C:$C)` hundreds of times (e.g. a spilled
+    /// header referenced across many downstream cells), each recomputing the
+    /// same result. Cache the computed array so repeats are an O(1) lookup.
+    /// Only plain range arguments are cached (values are stable within a pass);
+    /// cleared whenever the evaluation state is reset, exactly like `ifs_cache`.
+    pub(crate) unique_cache: HashMap<UniqueCacheKey, Vec<Vec<ArrayNode>>>,
+}
+
+/// Identifies a memoized UNIQUE result: the resolved source range plus the two
+/// mode flags. Calls with the same range and modes share one computed array.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct UniqueCacheKey {
+    /// (sheet, left_row, left_col, right_row, right_col)
+    pub(crate) range: (u32, i32, i32, i32, i32),
+    pub(crate) by_col: bool,
+    pub(crate) exactly_once: bool,
 }
 
 /// Cached spill ordering and the structural fingerprint it is valid for.
@@ -1868,6 +1887,7 @@ impl<'a> Model<'a> {
             ifs_cache: HashMap::new(),
             ifs_dimension_cache: HashMap::new(),
             spill_order_cache: None,
+            unique_cache: HashMap::new(),
         };
 
         model.parse_formulas();
@@ -3481,6 +3501,7 @@ impl<'a> Model<'a> {
             self.cells.clear();
             self.ifs_cache.clear();
             self.ifs_dimension_cache.clear();
+            self.unique_cache.clear();
             self.support.clear();
             self.clear_variable_stack();
             self.clear_lambdas();

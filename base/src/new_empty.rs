@@ -698,6 +698,7 @@ impl<'a> Model<'a> {
             ifs_cache: HashMap::new(),
             ifs_dimension_cache: HashMap::new(),
             spill_order_cache: None,
+            unique_cache: HashMap::new(),
         };
         model.parse_formulas();
         model.evaluate_conditional_formatting();
